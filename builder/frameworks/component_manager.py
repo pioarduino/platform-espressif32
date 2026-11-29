@@ -9,12 +9,13 @@ dependencies efficiently. It also provides the board memory fingerprint used
 by the Arduino HybridCompile checksum.
 """
 
+import ast
 import os
 import shutil
 import re
 import yaml
 from pathlib import Path
-from typing import Set, Optional, Dict, Any, List, Tuple, Pattern
+from typing import Set, Optional, Dict, Any, List, Tuple
 from yaml import SafeLoader
 from platformio.exception import PlatformioException
 
@@ -571,21 +572,38 @@ class ComponentHandler:
 
 class LibraryIgnoreHandler:
     """
-    Handles lib_ignore processing and include removal with optimized performance.
+    Handles lib_ignore processing and include removal.
 
     Manages the processing of lib_ignore entries from platformio.ini,
     converting library names to include paths and removing corresponding
     entries from the build script while protecting critical components.
-    Uses compiled regex patterns and caching for maximum performance.
+    Matches component names within CPPPATH entries without changing other options.
     """
+
+    _rainmaker_components = (
+        'espressif__esp_rainmaker', 'esp_rainmaker', 'rainmaker',
+        'espressif__rmaker_cmd_resp', 'espressif__rmaker_common',
+        'espressif__rmaker_common_events', 'espressif__rmaker_console',
+        'espressif__rmaker_system_ctrl', 'espressif__rmaker_time_sync',
+        'espressif__rmaker_work_queue',
+    )
+    _library_components = {
+        'zigbee': ('espressif__esp-zigbee-lib', 'espressif__esp-zboss-lib', 'zigbee'),
+        'matter': ('espressif__esp_matter', 'esp_matter',
+                   'esp_matter_console', 'esp_matter_bridge', 'matter'),
+        'esp_video': ('espressif__esp_video', 'esp_video'),
+        'esp_sr': ('espressif__esp-sr', 'esp_sr'),
+        'esp rainmaker': _rainmaker_components,
+        'rainmaker': _rainmaker_components,
+        'esp_rainmaker': _rainmaker_components,
+    }
 
     def __init__(self, config: ComponentManagerConfig, logger: ComponentLogger):
         """
         Initialize the library ignore handler with performance optimizations.
 
         Sets up the handler with configuration and logging dependencies,
-        initializes tracking for ignored libraries, and prepares optimized
-        caching and compiled patterns for maximum performance.
+        initializes tracking for ignored libraries, and prepares the library cache.
 
         Args:
             config: Configuration manager instance for accessing paths and settings
@@ -620,8 +638,6 @@ class LibraryIgnoreHandler:
 
         # Cache for expensive operations (lazy loaded)
         self._arduino_libraries_cache = None
-        self._compiled_patterns_cache = {}
-        self._cleanup_patterns = None
 
     def handle_lib_ignore(self) -> None:
         """
@@ -629,7 +645,7 @@ class LibraryIgnoreHandler:
 
         Main entry point for library ignore processing. Creates backup if needed,
         processes lib_ignore entries from the current environment, and removes
-        corresponding include paths from the build script using optimized algorithms.
+        corresponding include paths from the build script.
         """
         # Create backup before processing lib_ignore
         if not self.ignored_libs:
@@ -663,22 +679,19 @@ class LibraryIgnoreHandler:
             elif lib_ignore is None:
                 lib_ignore = []
 
-            component_mappings = {
-                'zigbee': ('espressif__esp-zigbee-lib',),
-                'matter': ('espressif__esp_matter', 'esp_matter',
-                           'esp_matter_console', 'esp_matter_bridge'),
-                'esp_video': ('espressif__esp_video',),
-                'esp_sr': ('espressif__esp-sr',),
-            }
-
             # Clean and normalize entries
             cleaned_entries = []
             for entry in lib_ignore:
                 entry = str(entry).strip()
                 if entry:
-                    include_names = component_mappings.get(entry.lower())
+                    include_names = self._library_components.get(entry.lower())
                     if include_names is None:
-                        include_names = (self._convert_lib_name_to_include(entry),)
+                        include_name = self._convert_lib_name_to_include(entry)
+                        include_names = next(
+                            (components for components in self._library_components.values()
+                             if include_name == components[0]),
+                            (include_name,),
+                        )
                     cleaned_entries.extend(
                         name for name in include_names
                         if name not in self._critical_components
@@ -815,6 +828,10 @@ class LibraryIgnoreHandler:
         lib_name_lower = lib_name.lower().replace(' ', '').replace('-', '_')
         dir_name_lower = dir_name.lower()
 
+        for name in (lib_name.lower().strip(), lib_name_lower, dir_name_lower):
+            if name in self._library_components:
+                return self._library_components[name][0]
+
         # Extended mapping list with Arduino Core Libraries
         extended_mapping = {
             # Core ESP32 mappings
@@ -937,6 +954,9 @@ class LibraryIgnoreHandler:
         """
         lib_name_lower = lib_name.lower()
 
+        if lib_name_lower in self._library_components:
+            return self._library_components[lib_name_lower][0]
+
         # Fast path optimization for DSP components (most performance-critical case)
         dsp_patterns = {
             'dsp', 'esp_dsp', 'dsps', 'fft2r', 'dsps_fft2r', 'esp-dsp',
@@ -994,56 +1014,12 @@ class LibraryIgnoreHandler:
 
         return cleaned_name
 
-    def _get_compiled_patterns(self, lib_name: str) -> List[Pattern]:
-        """
-        Get pre-compiled regex patterns for a library name with caching.
-
-        Compiles and caches regex patterns for library name matching
-        to avoid repeated compilation overhead during processing.
-
-        Args:
-            lib_name: Library name to create patterns for
-
-        Returns:
-            List of compiled regex patterns for the library
-        """
-        if lib_name not in self._compiled_patterns_cache:
-            escaped_name = re.escape(lib_name)
-            patterns = [
-                re.compile(rf'.*join\([^,]*,\s*"include",\s*"{escaped_name}"[^)]*\),?\n'),
-                re.compile(rf'.*"include/{escaped_name}"[^,\n]*,?\n'),
-                re.compile(rf'.*"[^"]*include[^"]*{escaped_name}[^"]*"[^,\n]*,?\n'),
-                re.compile(rf'.*"[^"]*/{escaped_name}/include[^"]*"[^,\n]*,?\n'),
-                re.compile(rf'.*"[^"]*{escaped_name}[^"]*include[^"]*"[^,\n]*,?\n'),
-                re.compile(rf'.*join\([^)]*"include"[^)]*"{escaped_name}"[^)]*\),?\n'),
-                re.compile(rf'.*"{escaped_name}/include"[^,\n]*,?\n'),
-                re.compile(rf'\s*"[^"]*[\\/]{escaped_name}[\\/][^"]*",?\n'),
-                re.compile(rf'.*Path\([^)]*\)\s*/\s*"include"\s*/\s*"{escaped_name}"[^,\n]*,?\n'),
-                re.compile(rf'.*Path\([^)]*{escaped_name}[^)]*\)\s*/\s*"include"[^,\n]*,?\n')
-            ]
-            self._compiled_patterns_cache[lib_name] = patterns
-        return self._compiled_patterns_cache[lib_name]
-
-    def _get_cleanup_patterns(self) -> List[Pattern]:
-        """
-        Get compiled cleanup patterns with caching.
-
-        Returns:
-            List of compiled regex patterns for content cleanup
-        """
-        if self._cleanup_patterns is None:
-            self._cleanup_patterns = [
-                re.compile(r'\n\s*\n'),
-                re.compile(r',\s*\n\s*\]')
-            ]
-        return self._cleanup_patterns
-
     def _remove_ignored_lib_includes(self) -> None:
         """
-        Remove include entries for ignored libraries using optimized batch processing.
+        Remove include entries for ignored libraries.
 
         Processes the Arduino build script to remove CPPPATH entries for
-        all ignored libraries using compiled regex patterns and batch processing.
+        all ignored libraries using component-aware path matching.
         Implements protection for BT/BLE components when dependencies are detected.
         """
         build_py_path = str(Path(self.config.arduino_libs_mcu) / "pioarduino-build.py")
@@ -1073,14 +1049,11 @@ class LibraryIgnoreHandler:
                     continue
                 libs_to_process.append(lib_name)
 
-            # Batch process all libraries using compiled patterns
+            # Batch process all libraries in CPPPATH entries
             if libs_to_process:
-                content, total_removed = self._batch_remove_patterns(content, libs_to_process)
+                content, total_removed = self._remove_cpppath_entries(content, libs_to_process)
 
-            # Clean up content once at the end
             if total_removed > 0:
-                content = self._cleanup_content(content)
-
                 # Validate and write changes
                 if self._validate_changes(original_content, content):
                     with open(build_py_path, 'w', encoding='utf-8') as f:
@@ -1090,49 +1063,55 @@ class LibraryIgnoreHandler:
         except Exception as e:
             self.logger.log_change(f"Error processing libraries: {e!s} ({e.__class__.__name__})")
 
-    def _batch_remove_patterns(self, content: str, libs_to_process: List[str]) -> Tuple[str, int]:
-        """
-        Process all libraries in batches using compiled patterns for optimal performance.
+    def _remove_cpppath_entries(self, content: str, libs_to_process: List[str]) -> Tuple[str, int]:
+        """Remove matching path expressions from literal CPPPATH lists only."""
+        tree = ast.parse(content)
+        source = content.encode('utf-8')
+        lines = source.splitlines(keepends=True)
+        offsets = [0]
+        for line in lines:
+            offsets.append(offsets[-1] + len(line))
 
-        Args:
-            content: File content to process
-            libs_to_process: List of library names to remove
+        def normalize(name):
+            return name.lower().replace('-', '_')
 
-        Returns:
-            Tuple of (modified_content, total_removed_count)
-        """
-        total_removed = 0
+        ignored = {normalize(name) for name in libs_to_process}
+        ignore_rainmaker = normalize(self._rainmaker_components[0]) in ignored
+        removals = []
+        for node in ast.walk(tree):
+            value = None
+            if isinstance(node, ast.keyword) and node.arg == 'CPPPATH':
+                value = node.value
+            elif isinstance(node, (ast.Assign, ast.AugAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if any((isinstance(target, ast.Name) and target.id == 'CPPPATH') or
+                       (isinstance(target, ast.Subscript) and
+                        isinstance(target.slice, ast.Constant) and
+                        target.slice.value == 'CPPPATH') for target in targets):
+                    value = node.value
+            if not isinstance(value, (ast.List, ast.Tuple)):
+                continue
+            for entry in value.elts:
+                parts = set()
+                for part in ast.walk(entry):
+                    if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                        parts.update(normalize(value) for value in re.split(r'[\\/]', part.value))
+                if not any(part in ignored or part.split('__', 1)[-1] in ignored or
+                           (ignore_rainmaker and
+                            (part == 'espressif__rmaker' or part.startswith('espressif__rmaker_')))
+                           for part in parts):
+                    continue
+                start = offsets[entry.lineno - 1] + entry.col_offset
+                end = offsets[entry.end_lineno - 1] + entry.end_col_offset
+                while end < len(source) and source[end:end + 1] in (b' ', b'\t'):
+                    end += 1
+                if source[end:end + 1] == b',':
+                    end += 1
+                removals.append((start, end))
 
-        for lib_name in libs_to_process:
-            patterns = self._get_compiled_patterns(lib_name)
-            removed_count = 0
-
-            for pattern in patterns:
-                matches = pattern.findall(content)
-                if matches:
-                    content = pattern.sub('', content)
-                    removed_count += len(matches)
-
-            if removed_count > 0:
-                self.logger.log_change(f"Ignored library: {lib_name} ({removed_count} entries)")
-                total_removed += removed_count
-
-        return content, total_removed
-
-    def _cleanup_content(self, content: str) -> str:
-        """
-        Optimized content cleanup using compiled patterns.
-
-        Args:
-            content: Content to clean up
-
-        Returns:
-            Cleaned content
-        """
-        cleanup_patterns = self._get_cleanup_patterns()
-        content = cleanup_patterns[0].sub('\n', content)
-        content = cleanup_patterns[1].sub('\n]', content)
-        return content
+        for start, end in sorted(removals, reverse=True):
+            source = source[:start] + source[end:]
+        return source.decode('utf-8'), len(removals)
 
     def _validate_changes(self, original_content: str, new_content: str) -> bool:
         """
@@ -1149,7 +1128,13 @@ class LibraryIgnoreHandler:
         if new_content != original_content:
             # Check that we still have essential structure elements
             essential_elements = ['CPPPATH', 'env.Append', '[', ']']
-            return all(element in new_content for element in essential_elements)
+            if not all(element in new_content for element in essential_elements):
+                return False
+            try:
+                ast.parse(new_content)
+            except SyntaxError:
+                return False
+            return True
         return True
 
     def _backup_pioarduino_build_py(self) -> None:

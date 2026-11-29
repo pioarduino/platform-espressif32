@@ -85,6 +85,94 @@ env.Append(LIBS=["-lespressif__esp_matter", "-lesp-zigbee.release"])
     def test_protects_critical_components(self):
         self.assertEqual(self.process(["esp_system"]), self.original)
 
+    def test_handles_path_forms_and_preserves_unrelated_options(self):
+        self.build_file.write_text('''env.Append(
+    CPPPATH=[
+        join(SDK, "include", "esp-idf", "espressif__esp_matter"),
+        join(
+            SDK, 'include', 'esp_matter', 'data_model'
+        ),
+        Path(SDK) / "include" / "Matter" / "src",
+        "/sdk/include/espressif__esp_matter/connectedhomeip/src",
+        join(SDK, "include", "esp_matter_extra"), join(SDK, "include", "esp_system"),
+    ],
+    OTHER=[join(SDK, "include", "esp_matter")],
+)
+''', encoding="utf-8")
+        result = self.process(["Matter"])
+        tree = ast.parse(result)
+        cpppath = next(node.value for node in ast.walk(tree)
+                       if isinstance(node, ast.keyword) and node.arg == "CPPPATH")
+        self.assertEqual(len(cpppath.elts), 2)
+        self.assertIn('"esp_matter_extra"', result)
+        self.assertIn('OTHER=[join(SDK, "include", "esp_matter")]', result)
+
+    def test_matches_managed_components_for_other_libraries(self):
+        self.build_file.write_text('''env.Append(CPPPATH=[
+    join(SDK, "include", "espressif__custom_component", "include"),
+    join(SDK, "include", "espressif__custom_component_extra", "include"),
+    join(SDK, "include", "esp_system", "include"),
+])
+''', encoding="utf-8")
+        result = self.process(["custom_component"])
+        self.assertNotIn('"espressif__custom_component"', result)
+        self.assertIn('"espressif__custom_component_extra"', result)
+
+    def test_handles_cpppath_assignments(self):
+        self.build_file.write_text('''CPPPATH = ["/sdk/Matter/include", "/sdk/esp_system/include"]
+env["CPPPATH"] += ["/sdk/esp_matter_console", "/sdk/esp_system"]
+env.Append(CPPPATH=["/sdk/espressif__esp_matter", "/sdk/esp_system"])
+''', encoding="utf-8")
+        result = self.process(["Matter"])
+        self.assertNotIn("Matter", result)
+        self.assertNotIn("esp_matter", result)
+        self.assertEqual(result.count("esp_system"), 3)
+
+    def test_library_mapping_is_shared_with_directory_aliases(self):
+        libraries = self.directory / "framework" / "libraries" / "Matter"
+        libraries.mkdir(parents=True)
+        (libraries / "library.properties").write_text("name=Alternate Matter Name\n", encoding="utf-8")
+        config = SimpleNamespace(env=FakeEnvironment(["Alternate Matter Name"]),
+                                 arduino_framework_dir=str(self.directory / "framework"))
+        handler = LibraryIgnoreHandler(config, SimpleNamespace(log_change=lambda message: None))
+        self.assertEqual(handler._map_library_to_include_path("Matter", "Matter"),
+                         "espressif__esp_matter")
+        self.assertIn("esp_matter_bridge", handler._get_lib_ignore_entries())
+
+    def test_rainmaker_removes_all_managed_components(self):
+        original = '''env.Append(CPPPATH=[
+    join(SDK, "include", "espressif__esp_rainmaker", "include"),
+    join(SDK, "include", "espressif__rmaker_common", "include"),
+    join(SDK, "include", "espressif__rmaker_common_events", "include"),
+    join(SDK, "include", "espressif__rmaker_future", "include"),
+    join(SDK, "include", "other__rmaker_future", "include"),
+    join(SDK, "include", "espressif__rmakerish", "include"),
+    join(SDK, "include", "esp_system", "include"),
+], LIBS=["-lespressif__esp_rainmaker"])
+'''
+        for name in ("ESP RainMaker", "rainmaker", "ESP_RAINMAKER"):
+            with self.subTest(name=name):
+                self.build_file.write_text(original, encoding="utf-8")
+                result = self.process([name])
+                for component in ("espressif__esp_rainmaker", "espressif__rmaker_common",
+                                  "espressif__rmaker_common_events", "espressif__rmaker_future"):
+                    self.assertNotIn(f'"{component}"', result)
+                self.assertIn('"other__rmaker_future"', result)
+                self.assertIn('"espressif__rmakerish"', result)
+                self.assertIn('"esp_system"', result)
+                self.assertIn('LIBS=["-lespressif__esp_rainmaker"]', result)
+
+        self.build_file.write_text(original, encoding="utf-8")
+        self.assertEqual(self.process(["Matter"]), original)
+
+    def test_rainmaker_library_name_maps_without_framework(self):
+        config = SimpleNamespace(env=FakeEnvironment(["ESP RainMaker"]),
+                                 arduino_framework_dir=None)
+        handler = LibraryIgnoreHandler(config, SimpleNamespace(log_change=lambda message: None))
+        self.assertEqual(handler._map_library_to_include_path("ESP RainMaker", "other"),
+                         "espressif__esp_rainmaker")
+        self.assertIn("espressif__rmaker_common", handler._get_lib_ignore_entries())
+
 
 if __name__ == "__main__":
     unittest.main()
