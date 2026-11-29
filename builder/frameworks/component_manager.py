@@ -587,6 +587,7 @@ class LibraryIgnoreHandler:
         'espressif__rmaker_system_ctrl', 'espressif__rmaker_time_sync',
         'espressif__rmaker_work_queue',
     )
+    _insights_components = ('espressif__esp_insights', 'esp_insights', 'insights')
     _library_components = {
         'zigbee': ('espressif__esp-zigbee-lib', 'espressif__esp-zboss-lib', 'zigbee'),
         'matter': ('espressif__esp_matter', 'esp_matter',
@@ -596,6 +597,9 @@ class LibraryIgnoreHandler:
         'esp rainmaker': _rainmaker_components,
         'rainmaker': _rainmaker_components,
         'esp_rainmaker': _rainmaker_components,
+        'esp insights': _insights_components,
+        'insights': _insights_components,
+        'esp_insights': _insights_components,
     }
 
     def __init__(self, config: ComponentManagerConfig, logger: ComponentLogger):

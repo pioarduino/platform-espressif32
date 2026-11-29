@@ -173,6 +173,39 @@ env.Append(CPPPATH=["/sdk/espressif__esp_matter", "/sdk/esp_system"])
                          "espressif__esp_rainmaker")
         self.assertIn("espressif__rmaker_common", handler._get_lib_ignore_entries())
 
+    def test_insights_removes_its_paths_without_removing_shared_components(self):
+        original = '''env.Append(CPPPATH=[
+    join(SDK, "include", "espressif__esp_insights", "include"),
+    join(SDK, "include", "esp_insights", "include"),
+    join(SDK, "libraries", "Insights", "src"),
+    join(SDK, "include", "espressif__esp_diagnostics", "include"),
+    join(SDK, "include", "espressif__esp_diag_data_store", "include"),
+    join(SDK, "include", "espressif__esp_rainmaker", "include"),
+    join(SDK, "include", "esp_system", "include"),
+], LIBS=["-lespressif__esp_insights"])
+'''
+        for name in ("ESP Insights", "Insights", "ESP_INSIGHTS"):
+            with self.subTest(name=name):
+                self.build_file.write_text(original, encoding="utf-8")
+                result = self.process([name])
+                for component in ("espressif__esp_insights", "esp_insights", "Insights"):
+                    self.assertNotIn(f'"{component}"', result)
+                for component in ("espressif__esp_diagnostics", "espressif__esp_diag_data_store",
+                                  "espressif__esp_rainmaker", "esp_system"):
+                    self.assertIn(f'"{component}"', result)
+                self.assertIn('LIBS=["-lespressif__esp_insights"]', result)
+
+        self.build_file.write_text(original, encoding="utf-8")
+        self.assertEqual(self.process(["Matter"]), original)
+
+    def test_insights_library_name_maps_without_framework(self):
+        config = SimpleNamespace(env=FakeEnvironment(["ESP Insights"]),
+                                 arduino_framework_dir=None)
+        handler = LibraryIgnoreHandler(config, SimpleNamespace(log_change=lambda message: None))
+        self.assertEqual(handler._map_library_to_include_path("ESP Insights", "other"),
+                         "espressif__esp_insights")
+        self.assertIn("espressif__esp_insights", handler._get_lib_ignore_entries())
+
 
 if __name__ == "__main__":
     unittest.main()
