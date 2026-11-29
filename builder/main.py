@@ -1010,7 +1010,7 @@ if IS_WINDOWS and not env.IsIntegrationDump():
     env["TEMPFILESUFFIX"] = ".rsp"
     env["MAXLINELENGTH"] = 4096  # increase the conservative default value of 2048
 
-    for _var in ["CCCOM", "CXXCOM", "ASCOM", "ASPPCOM", "ARCOM", "LINKCOM"]:
+    for _var in ["CCCOM", "CXXCOM", "ASCOM", "ASPPCOM", "LINKCOM"]:
         if _var in env and "TEMPFILE" not in str(env[_var]):
             env[_var] = "${TEMPFILE('%s')}" % env[_var]
 
