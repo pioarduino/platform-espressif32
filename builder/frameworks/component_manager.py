@@ -663,16 +663,26 @@ class LibraryIgnoreHandler:
             elif lib_ignore is None:
                 lib_ignore = []
 
+            component_mappings = {
+                'zigbee': ('espressif__esp-zigbee-lib',),
+                'matter': ('espressif__esp_matter', 'esp_matter',
+                           'esp_matter_console', 'esp_matter_bridge'),
+                'esp_video': ('espressif__esp_video',),
+                'esp_sr': ('espressif__esp-sr',),
+            }
+
             # Clean and normalize entries
             cleaned_entries = []
             for entry in lib_ignore:
                 entry = str(entry).strip()
                 if entry:
-                    # Convert library names to potential include directory names
-                    include_name = self._convert_lib_name_to_include(entry)
-                    # Use optimized set lookup for critical components check (O(1) vs O(n))
-                    if include_name not in self._critical_components:
-                        cleaned_entries.append(include_name)
+                    include_names = component_mappings.get(entry.lower())
+                    if include_names is None:
+                        include_names = (self._convert_lib_name_to_include(entry),)
+                    cleaned_entries.extend(
+                        name for name in include_names
+                        if name not in self._critical_components
+                    )
 
             return sorted(set(cleaned_entries))
 
