@@ -1010,9 +1010,11 @@ if IS_WINDOWS and not env.IsIntegrationDump():
     env["TEMPFILESUFFIX"] = ".rsp"
     env["MAXLINELENGTH"] = 4096  # increase the conservative default value of 2048
 
-    for _var in ["CCCOM", "CXXCOM", "ASCOM", "ASPPCOM", "LINKCOM"]:
+    for _var in ["CCCOM", "CXXCOM", "ASCOM", "ASPPCOM", "ARCOM", "LINKCOM"]:
         if _var in env and "TEMPFILE" not in str(env[_var]):
-            env[_var] = "${TEMPFILE('%s')}" % env[_var]
+            _orig_var = f"_ORIG_{_var}"
+            env[_orig_var] = env[_var]
+            env[_var] = "${TEMPFILE('$%s')}" % _orig_var
 
 # Check if lib_archive is set in platformio.ini and set it to False
 # if not found. This makes weak defs in framework and libs possible.
