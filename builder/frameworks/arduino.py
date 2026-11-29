@@ -26,7 +26,6 @@ import hashlib
 import os
 import shutil
 import sys
-import threading
 from contextlib import suppress
 from os.path import join, exists, isabs, splitdrive, commonpath, relpath
 from pathlib import Path
@@ -44,11 +43,6 @@ UNICORE_FLAGS = {
     "CORE32SOLO1",
     "CONFIG_FREERTOS_UNICORE=y"
 }
-
-# Thread-safe lock for one-time warning message
-_WARN_LOCK = threading.Lock()
-_LONG_PATH_WARNING_SHOWN = False
-
 
 # Cache class for frequently used paths
 class PathCache:
@@ -83,40 +77,6 @@ class PathCache:
                 str(Path(self.framework_lib_dir) / self.chip_variant / "include")
             )
         return self._sdk_dir
-
-
-def check_and_warn_long_path_support():
-    """Checks Windows long path support and issues warning if disabled"""
-    global _LONG_PATH_WARNING_SHOWN
-    with _WARN_LOCK:
-        if not IS_WINDOWS or _LONG_PATH_WARNING_SHOWN:
-            return
-        try:
-            import winreg
-            key = winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\FileSystem"
-            )
-            value, _ = winreg.QueryValueEx(key, "LongPathsEnabled")
-            winreg.CloseKey(key)
-            if value != 1:
-                print("*** WARNING: Windows Long Path Support is disabled ***")
-                print("*** Enable it for better performance: ***")
-                print("*** 1. Run as Administrator: gpedit.msc ***")
-                print("*** 2. Navigate to: Computer Configuration > "
-                      "Administrative Templates > System > Filesystem ***")
-                print("*** 3. Enable 'Enable Win32 long paths' ***")
-                print("*** OR run PowerShell as Admin: ***")
-                print("*** New-ItemProperty -Path "
-                      "'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem' "
-                      "-Name 'LongPathsEnabled' -Value 1 -PropertyType DWORD "
-                      "-Force ***")
-                print("*** Restart required after enabling ***")
-        except Exception:
-            print("*** WARNING: Could not check Long Path Support status ***")
-            print("*** Consider enabling Windows Long Path Support for "
-                  "better performance ***")
-        _LONG_PATH_WARNING_SHOWN = True
 
 
 # Secure deletion functions
@@ -513,10 +473,6 @@ if ("arduino" in pioframework and "espidf" not in pioframework and
     # silence scons command output
     silent_action.strfunction = lambda target, source, env: ''
     env.AddPostAction("checkprogsize", silent_action)
-
-    if IS_WINDOWS and not IS_INTEGRATION_DUMP:
-        check_and_warn_long_path_support()
-
 
     build_script_path = str(Path(FRAMEWORK_DIR) / "tools" / "pioarduino-build.py")
     SConscript(build_script_path)

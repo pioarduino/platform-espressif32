@@ -23,6 +23,7 @@ import sys
 from os.path import isfile, join
 from pathlib import Path
 import importlib.util
+import threading
 
 from SCons.Script import (
     ARGUMENTS,
@@ -46,6 +47,10 @@ platform_dir = Path(env.PioPlatform().get_dir())
 framework_dir = platform.get_package_dir("framework-arduinoespressif32")
 core_dir = projectconfig.get("platformio", "core_dir")
 build_dir = Path(projectconfig.get("platformio", "build_dir"))
+
+# Thread-safe lock for one-time warning message
+_WARN_LOCK = threading.Lock()
+_LONG_PATH_WARNING_SHOWN = False
 
 # Configure Python environment through centralized platform management
 # Must happen before importing penv-installed packages (fatfs, littlefs, etc.)
@@ -959,8 +964,44 @@ env.Replace(
     PROGSUFFIX=".elf",
 )
 
+def check_and_warn_long_path_support():
+    """Checks Windows long path support and issues warning if disabled"""
+    global _LONG_PATH_WARNING_SHOWN
+    with _WARN_LOCK:
+        if not IS_WINDOWS or _LONG_PATH_WARNING_SHOWN:
+            return
+        try:
+            import winreg
+            key = winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\FileSystem"
+            )
+            value, _ = winreg.QueryValueEx(key, "LongPathsEnabled")
+            winreg.CloseKey(key)
+            if value != 1:
+                print("*** WARNING: Windows Long Path Support is disabled ***")
+                print("*** Enable it for better performance: ***")
+                print("*** 1. Run as Administrator: gpedit.msc ***")
+                print("*** 2. Navigate to: Computer Configuration > "
+                      "Administrative Templates > System > Filesystem ***")
+                print("*** 3. Enable 'Enable Win32 long paths' ***")
+                print("*** OR run PowerShell as Admin: ***")
+                print("*** New-ItemProperty -Path "
+                      "'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem' "
+                      "-Name 'LongPathsEnabled' -Value 1 -PropertyType DWORD "
+                      "-Force ***")
+                print("*** Restart required after enabling ***")
+        except Exception:
+            print("*** WARNING: Could not check Long Path Support status ***")
+            print("*** Consider enabling Windows Long Path Support for "
+                  "better performance ***")
+        _LONG_PATH_WARNING_SHOWN = True
+
 if IS_WINDOWS and not env.IsIntegrationDump():
     from SCons.Platform import TempFileMunge
+
+    # Check and warn about Windows long path support
+    check_and_warn_long_path_support()
 
     # Use response files (@file.rsp) when command lines exceed MAXLINELENGTH
     # to avoid Windows command-line length limits across all frameworks.
