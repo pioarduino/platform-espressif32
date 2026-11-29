@@ -959,6 +959,20 @@ env.Replace(
     PROGSUFFIX=".elf",
 )
 
+if IS_WINDOWS and not env.IsIntegrationDump():
+    from SCons.Platform import TempFileMunge
+
+    # Use response files (@file.rsp) when command lines exceed MAXLINELENGTH
+    # to avoid Windows command-line length limits across all frameworks.
+    env["TEMPFILE"] = TempFileMunge
+    env["TEMPFILEPREFIX"] = "@"
+    env["TEMPFILESUFFIX"] = ".rsp"
+    env["MAXLINELENGTH"] = 4096  # increase the conservative default value of 2048
+
+    for _var in ["CCCOM", "CXXCOM", "ASCOM", "ASPPCOM", "ARCOM", "LINKCOM"]:
+        if _var in env and "TEMPFILE" not in str(env[_var]):
+            env[_var] = "${TEMPFILE('%s')}" % env[_var]
+
 # Check if lib_archive is set in platformio.ini and set it to False
 # if not found. This makes weak defs in framework and libs possible.
 if not check_lib_archive_exists():
