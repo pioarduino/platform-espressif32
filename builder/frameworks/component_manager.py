@@ -1080,6 +1080,7 @@ class LibraryIgnoreHandler:
             return name.lower().replace('-', '_')
 
         ignored = {normalize(name) for name in libs_to_process}
+        critical = {normalize(name) for name in self._critical_components}
         ignore_rainmaker = normalize(self._rainmaker_components[0]) in ignored
         removals = []
         for node in ast.walk(tree):
@@ -1100,6 +1101,9 @@ class LibraryIgnoreHandler:
                 for part in ast.walk(entry):
                     if isinstance(part, ast.Constant) and isinstance(part.value, str):
                         parts.update(normalize(value) for value in re.split(r'[\\/]', part.value))
+                if any(part in critical or part.split('__', 1)[-1] in critical
+                       for part in parts):
+                    continue
                 if not any(part in ignored or part.split('__', 1)[-1] in ignored or
                            (ignore_rainmaker and
                             (part == 'espressif__rmaker' or part.startswith('espressif__rmaker_')))

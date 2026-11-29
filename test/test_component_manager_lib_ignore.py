@@ -85,6 +85,23 @@ env.Append(LIBS=["-lespressif__esp_matter", "-lesp-zigbee.release"])
     def test_protects_critical_components(self):
         self.assertEqual(self.process(["esp_system"]), self.original)
 
+    def test_protects_critical_paths_under_ignored_library(self):
+        self.build_file.write_text('''env.Append(CPPPATH=[
+    join(SDK, "libraries", "Matter", "esp_system", "include"),
+    "/sdk/Matter/freertos/include",
+    join(SDK, "include", "espressif__esp_matter", "espressif__esp_common", "include"),
+    join(SDK, "include", "espressif__esp_matter", "connectedhomeip", "src"),
+    join(SDK, "libraries", "Matter", "esp_system_extra", "include"),
+    join(SDK, "include", "esp_system", "include"),
+])
+''', encoding="utf-8")
+        result = self.process(["Matter"])
+        for component in ("freertos", "espressif__esp_common"):
+            self.assertIn(component, result)
+        self.assertIn('"Matter", "esp_system"', result)
+        self.assertNotIn('"connectedhomeip"', result)
+        self.assertNotIn('"esp_system_extra"', result)
+
     def test_handles_path_forms_and_preserves_unrelated_options(self):
         self.build_file.write_text('''env.Append(
     CPPPATH=[
