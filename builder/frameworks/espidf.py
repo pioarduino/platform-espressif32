@@ -992,50 +992,53 @@ def HandleArduinoIDFsettings(env):
         checksum = get_MD5_hash(checksum_source.strip() + mcu
                                 + board_memory_fingerprint(env, board))
         
-        with open(sdkconfig_src, 'r', encoding='utf-8') as src, open(sdkconfig_dst, 'w', encoding='utf-8') as dst:
-            # Write checksum header (critical for compilation decision logic)
-            dst.write(f"# TASMOTA__{checksum}\n")
-            
-            # Process each line from source sdkconfig
-            src_lines = src.readlines()
-            
-            for line in src_lines:
-                flag_name = extract_flag_name(line)
-                
-                if flag_name is None:
-                    dst.write(line)
+        cleaned_flags = [flag.replace("'", "") for flag in idf_config_flags]
+        custom_names = set()
+        retained_flags = []
+        for flag in reversed(cleaned_flags):
+            flag_name = extract_flag_name(flag)
+            if flag_name is not None:
+                if flag_name in custom_names:
                     continue
-                
-                # Check if we have a custom replacement for this flag
-                # Search from the end so that later entries (user overrides) win
-                flag_replaced = False
-                last_match_idx = None
-                for idx in range(len(idf_config_flags) - 1, -1, -1):
-                    custom_flag_name = extract_flag_name(idf_config_flags[idx].replace("'", ""))
-                    if flag_name == custom_flag_name:
-                        if last_match_idx is None:
-                            last_match_idx = idx
-                        else:
-                            # Remove earlier duplicate (lower priority)
-                            idf_config_flags.pop(idx)
-                            if last_match_idx > idx:
-                                last_match_idx -= 1
-                
-                if last_match_idx is not None:
-                    custom_flag = idf_config_flags.pop(last_match_idx)
-                    cleaned_flag = custom_flag.replace("'", "")
-                    dst.write(cleaned_flag + "\n")
-                    print(f"Replace: {line.strip()} with: {cleaned_flag}")
-                    flag_replaced = True
-                
-                if not flag_replaced:
+                custom_names.add(flag_name)
+            retained_flags.append(flag)
+        cleaned_flags = list(reversed(retained_flags))
+
+        with open(sdkconfig_src, 'r', encoding='utf-8') as src, open(sdkconfig_dst, 'w', encoding='utf-8') as dst:
+            dst.write(f"# TASMOTA__{checksum}\n")
+            pending_default = []
+            last_line = "\n"
+            for line in src:
+                flag_name = extract_flag_name(line)
+                if line.strip() == "# default:":
+                    pending_default.append(line)
+                    continue
+                if pending_default and flag_name is None and line.strip() not in (
+                    "# Deprecated options for backward compatibility",
+                    "# End of deprecated options",
+                ):
+                    pending_default.append(line)
+                    continue
+                if pending_default:
+                    for pending_line in pending_default:
+                        if flag_name not in custom_names or pending_line.strip() != "# default:":
+                            dst.write(pending_line)
+                            last_line = pending_line
+                    pending_default = []
+                if flag_name not in custom_names:
                     dst.write(line)
-            
-            # Add any remaining new flags
-            for remaining_flag in idf_config_flags:
-                cleaned_flag = remaining_flag.replace("'", "")
-                print(f"Add: {cleaned_flag}")
-                dst.write(cleaned_flag + "\n")
+                    last_line = line
+            for pending_line in pending_default:
+                if not custom_names or pending_line.strip() != "# default:":
+                    dst.write(pending_line)
+                    last_line = pending_line
+            if not last_line.endswith("\n"):
+                dst.write("\n")
+            for flag in cleaned_flags:
+                if flag.strip() == "# default:":
+                    continue
+                print(f"Add: {flag}")
+                dst.write(flag + "\n")
 
     
     # Main execution logic
