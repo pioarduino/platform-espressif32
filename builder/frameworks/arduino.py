@@ -301,6 +301,33 @@ def has_picolibc_config():
             "CONFIG_LIBC_PICOLIBC=y" in board_sdkconfig)
 
 
+def needs_suboptimal_rom_libc_ld(framework_lib_dir, chip_variant, mcu):
+    """Return ROM suboptimal-libc linker script name if required by sdkconfig.
+
+    Mirrors ESP-IDF's components/esp_rom/CMakeLists.txt rule:
+    CONFIG_ESP_ROM_HAS_SUBOPTIMAL_NEWLIB_ON_MISALIGNED_MEMORY and not
+    CONFIG_LIBC_OPTIMIZED_MISALIGNED_ACCESS.
+    """
+    if not framework_lib_dir:
+        return None
+    sdkconfig_path = Path(framework_lib_dir) / "sdkconfig"
+    if not sdkconfig_path.is_file():
+        return None
+    ld_name = f"{mcu}.rom.libc-suboptimal_for_misaligned_mem.ld"
+    ld_path = Path(framework_lib_dir) / chip_variant / "ld" / ld_name
+    if not ld_path.is_file():
+        return None
+    try:
+        lines = sdkconfig_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    has_suboptimal = "CONFIG_ESP_ROM_HAS_SUBOPTIMAL_NEWLIB_ON_MISALIGNED_MEMORY=y" in lines
+    has_optimized = "CONFIG_LIBC_OPTIMIZED_MISALIGNED_ACCESS=y" in lines
+    if has_suboptimal and not has_optimized:
+        return ld_name
+    return None
+
+
 # Esp32 settings for solo1 and PSRAM
 if flag_custom_sdkconfig or flag_custom_component_add:
     if not env.get('BUILD_UNFLAGS'):  # Initialize if not set
@@ -501,6 +528,13 @@ if ("arduino" in pioframework and "espidf" not in pioframework and
             "-Wl,--wrap=esp_bt_mem_release",
             "-Wl,--wrap=esp_bt_controller_mem_release",
         ])
+
+    if flag_hybrid_compile:
+        suboptimal_ld = needs_suboptimal_rom_libc_ld(
+            FRAMEWORK_LIB_DIR, chip_variant, mcu
+        )
+        if suboptimal_ld and suboptimal_ld not in env.Flatten(env.get("LINKFLAGS", [])):
+            env.Append(LINKFLAGS=["-T", suboptimal_ld])
 
     from arduino_link_libs import configure_arduino_link_libs
     configure_arduino_link_libs(
