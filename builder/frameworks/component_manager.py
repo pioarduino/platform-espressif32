@@ -10,6 +10,7 @@ by the Arduino HybridCompile checksum.
 """
 
 import ast
+import json
 import os
 import shutil
 import re
@@ -57,6 +58,15 @@ def board_memory_fingerprint(env, board):
     return f"|{'PSRAM' in extra_flags}|{memory_type}|{psram_type}"
 
 
+def custom_component_add_fingerprint(env) -> str:
+    """Normalized custom_component_add value as a string for the HybridCompile checksum."""
+    raw = _project_option(env, "custom_component_add").strip()
+    if not raw:
+        return ""
+    normalized = "\n".join(line.strip() for line in raw.splitlines() if line.strip())
+    return f"|custom_component_add={normalized}"
+
+
 class ComponentManagerConfig:
     """
     Handles configuration and environment setup for component management.
@@ -89,6 +99,7 @@ class ComponentManagerConfig:
         self.chip_variant = chip_variant if chip_variant else self.mcu
         # Get project source directory path
         self.project_src_dir = env.subst("$PROJECT_SRC_DIR")
+        self.project_dir = env.subst("$PROJECT_DIR")
 
         # Cache expensive operations using lazy loading
         self._arduino_framework_dir = None
@@ -1516,4 +1527,276 @@ class ComponentManager:
 
         except (IOError, OSError) as e:
             print(f"Error adding LTO flags: {e}")
+            return False
+
+    _IGNORED_COMPONENT_SUBDIRS = frozenset({
+        "test", "tests", "examples", "demos", "docs", ".git",
+        ".devcontainer", "scripts", "zephyr", "sbom", "configs", "env_support"
+    })
+
+    def _get_custom_component_fs_names(self) -> List[str]:
+        """Return filesystem-safe component names from custom_component_add."""
+        add_option = self.config.env.GetProjectOption("custom_component_add", None)
+        if not add_option:
+            return []
+        entries = add_option if isinstance(add_option, (list, tuple)) else str(add_option).splitlines()
+        names: List[str] = []
+        for entry in entries:
+            entry = str(entry).strip()
+            if not entry:
+                continue
+            comp_name, _ = self.component_handler._parse_component_entry(entry)
+            fs_name = self.component_handler._convert_component_name_to_filesystem(comp_name)
+            if fs_name and fs_name not in names:
+                names.append(fs_name)
+        return names
+
+    _CMAKE_REGISTER_KEYWORDS = (
+        "SRCS", "SRC_DIRS", "EXCLUDE_SRCS", "INCLUDE_DIRS", "PRIV_INCLUDE_DIRS",
+        "REQUIRES", "PRIV_REQUIRES", "LDFRAGMENTS", "EMBED_FILES",
+        "EMBED_TXTFILES", "KCONFIG", "WHOLE_ARCHIVE",
+    )
+
+    def _collect_added_components(self, content: str) -> List[str]:
+        """Collect configured custom_component_add components and added transitive deps."""
+        configured = self._get_custom_component_fs_names()
+        if not configured:
+            return []
+
+        project_dir = getattr(self.config, "project_dir", None) or self.config.env.subst("$PROJECT_DIR")
+        managed_dir = Path(project_dir) / "managed_components"
+
+        existing_libs = set(re.findall(r'["\']-l([A-Za-z0-9_.+-]+)["\']', content))
+        components = list(configured)
+
+        if managed_dir.is_dir():
+            for entry in sorted(managed_dir.iterdir()):
+                if not entry.is_dir():
+                    continue
+                name = entry.name
+                if name in components:
+                    continue
+                stripped = name[len("espressif__"):] if name.startswith("espressif__") else name
+                if name in existing_libs or stripped in existing_libs:
+                    continue
+                if any(f"{q}{cand}{q}" in content for q in ('"', "'") for cand in (name, stripped)):
+                    continue
+                components.append(name)
+
+        return components
+
+    @classmethod
+    def _has_header_files(cls, directory: Path) -> bool:
+        return any(
+            p.is_file() and p.suffix in (".h", ".hpp")
+            for p in directory.iterdir()
+        )
+
+    @classmethod
+    def _parse_cmake_include_dirs(cls, comp_dir: Path) -> List[str]:
+        """Extract literal INCLUDE_DIRS from a component's CMakeLists.txt."""
+        cmake_file = comp_dir / "CMakeLists.txt"
+        if not cmake_file.is_file():
+            return []
+        try:
+            text = cmake_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return []
+
+        match = re.search(r'\bidf_component_register\s*\((.*?)\)', text, re.DOTALL)
+        if not match:
+            return []
+
+        cmake_vars: Dict[str, List[str]] = {}
+        for var_match in re.finditer(r'\bset\s*\(\s*([A-Za-z0-9_]+)\s+(.*?)\)', text, re.DOTALL):
+            var_name = var_match.group(1)
+            var_body = re.sub(r'#[^\n]*', '', var_match.group(2))
+            var_tokens = re.findall(r'"([^"]*)"|\'([^\']*)\'|([^\s()]+)', var_body)
+            cmake_vars[var_name] = [a or b or c for a, b, c in var_tokens]
+
+        body = re.sub(r'#[^\n]*', '', match.group(1))
+        tokens = re.findall(r'"([^"]*)"|\'([^\']*)\'|([^\s()]+)', body)
+        flat_tokens = [a or b or c for a, b, c in tokens]
+
+        include_dirs: List[str] = []
+        collecting = False
+        for tok in flat_tokens:
+            if tok in cls._CMAKE_REGISTER_KEYWORDS:
+                collecting = (tok == "INCLUDE_DIRS")
+                continue
+            if not collecting:
+                continue
+            expanded_tokens = [tok]
+            if "${" in tok:
+                var_ref = re.fullmatch(r'\$\{([A-Za-z0-9_]+)\}', tok)
+                if var_ref and var_ref.group(1) in cmake_vars:
+                    expanded_tokens = cmake_vars[var_ref.group(1)]
+                else:
+                    continue
+            for item in expanded_tokens:
+                if "$" in item:
+                    continue
+                resolved = (comp_dir / item).resolve()
+                if resolved.is_dir():
+                    resolved_str = str(resolved)
+                    if resolved_str not in include_dirs:
+                        include_dirs.append(resolved_str)
+        return include_dirs
+
+    @classmethod
+    def _collect_component_include_dirs(cls, comp_dir: Path) -> List[str]:
+        """Collect include directories for a managed IDF component."""
+        if not comp_dir.is_dir():
+            return []
+
+        cmake_includes = cls._parse_cmake_include_dirs(comp_dir)
+        if cmake_includes:
+            return cmake_includes
+
+        include_dirs: List[str] = []
+        inc_sub = comp_dir / "include"
+        if inc_sub.is_dir():
+            include_dirs.append(str(inc_sub))
+
+        if cls._has_header_files(comp_dir) or not inc_sub.is_dir():
+            root_str = str(comp_dir)
+            if root_str not in include_dirs:
+                include_dirs.append(root_str)
+
+        if not inc_sub.is_dir() and not cls._has_header_files(comp_dir):
+            for child in sorted(comp_dir.iterdir()):
+                if (child.is_dir()
+                        and child.name not in cls._IGNORED_COMPONENT_SUBDIRS
+                        and cls._has_header_files(child)):
+                    include_dirs.append(str(child))
+
+        return include_dirs
+
+    @classmethod
+    def _is_ignored_component_include(cls, inc: str, comp_dir: Path) -> bool:
+        try:
+            rel = Path(inc).resolve().relative_to(comp_dir.resolve())
+        except (OSError, ValueError):
+            return False
+        return bool(rel.parts) and rel.parts[0] in cls._IGNORED_COMPONENT_SUBDIRS
+
+    def apply_custom_component_add(self) -> bool:
+        """
+        Add include paths and linker flags for custom_component_add components
+        to pioarduino-build.py.
+
+        Returns:
+            bool: True if successful, False otherwise
+        """
+        build_py_path = str(Path(self.config.arduino_libs_mcu) / "pioarduino-build.py")
+
+        if not os.path.exists(build_py_path):
+            print(f"Warning: pioarduino-build.py not found at {build_py_path}")
+            return False
+
+        try:
+            with open(build_py_path, 'r', encoding='utf-8') as f:
+                content = f.read()
+
+            components = self._collect_added_components(content)
+            if not components:
+                return True
+
+            project_dir = getattr(self.config, "project_dir", None) or self.config.env.subst("$PROJECT_DIR")
+            managed_dir = Path(project_dir) / "managed_components"
+            lib_dir = Path(self.config.arduino_libs_mcu) / "lib"
+
+            component_libs_map: Dict[str, List[str]] = {}
+            libs_manifest = Path(self.config.arduino_libs_mcu) / "custom_component_libs.json"
+            if libs_manifest.is_file():
+                try:
+                    loaded = json.loads(libs_manifest.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        component_libs_map = loaded
+                except (OSError, ValueError):
+                    pass
+
+            component_includes_map: Dict[str, List[str]] = {}
+            includes_manifest = Path(self.config.arduino_libs_mcu) / "custom_component_includes.json"
+            if includes_manifest.is_file():
+                try:
+                    loaded = json.loads(includes_manifest.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        component_includes_map = loaded
+                except (OSError, ValueError):
+                    pass
+
+            existing_libs = set(re.findall(r'["\']-l([A-Za-z0-9_.+-]+)["\']', content))
+            include_paths: List[str] = []
+            lib_flags: List[str] = []
+
+            for comp in components:
+                comp_dir = managed_dir / comp
+                if comp in component_includes_map:
+                    comp_includes = [
+                        inc for inc in component_includes_map[comp]
+                        if not self._is_ignored_component_include(inc, comp_dir)
+                    ]
+                    inc_sub = comp_dir / "include"
+                    if inc_sub.is_dir():
+                        inc_sub_str = str(inc_sub)
+                        if inc_sub_str not in comp_includes and str(inc_sub.resolve()) not in comp_includes:
+                            comp_includes.append(inc_sub_str)
+                else:
+                    comp_includes = self._collect_component_include_dirs(comp_dir)
+                for inc in comp_includes:
+                    if inc not in include_paths:
+                        include_paths.append(inc)
+                archive_names = component_libs_map.get(comp) or [comp]
+                for archive_name in archive_names:
+                    if archive_name in existing_libs:
+                        continue
+                    if (lib_dir / f"lib{archive_name}.a").is_file():
+                        flag = f"-l{archive_name}"
+                        if flag not in lib_flags:
+                            lib_flags.append(flag)
+
+            modified = False
+
+            if include_paths:
+                cpppath_match = re.search(r'(?m)^    CPPPATH=\[', content) or re.search(r'CPPPATH=\[', content)
+                if cpppath_match:
+                    insert_pos = cpppath_match.end()
+                    new_entries = "".join(
+                        f"\n        {repr(inc)},"
+                        for inc in include_paths
+                        if repr(inc) not in content
+                    )
+                    if new_entries:
+                        content = content[:insert_pos] + new_entries + content[insert_pos:]
+                        modified = True
+
+            if lib_flags:
+                libs_match = re.search(r'(?m)^    LIBS=\[', content)
+                if not libs_match:
+                    matches = list(re.finditer(r'LIBS=\[', content))
+                    libs_match = matches[-1] if matches else None
+                if libs_match:
+                    insert_pos = libs_match.end()
+                    new_entries = "".join(
+                        f"\n        {repr(flag)},"
+                        for flag in lib_flags
+                        if repr(flag) not in content[insert_pos:]
+                    )
+                    if new_entries:
+                        content = content[:insert_pos] + new_entries + content[insert_pos:]
+                        modified = True
+
+            if modified:
+                with open(build_py_path, 'w', encoding='utf-8') as f:
+                    f.write(content)
+                self.logger.log_change(
+                    f"Added custom component paths/libs to pioarduino-build.py: {', '.join(components)}"
+                )
+                print(f"*** Added custom_component_add paths and libs: {', '.join(components)} ***")
+
+            return True
+
+        except (IOError, OSError) as e:
+            print(f"Error applying custom_component_add: {e}")
             return False

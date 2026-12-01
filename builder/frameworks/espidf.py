@@ -285,6 +285,7 @@ def copy_idf_component_archives(lib_src, lib_dst, build_script=None):
 
     link_names = read_link_library_names(build_script)
     used_names = set()
+    component_archives = {}
     for folder in sorted(lib_src.iterdir()):
         if not folder.is_dir():
             continue
@@ -325,6 +326,8 @@ def copy_idf_component_archives(lib_src, lib_dst, build_script=None):
                 link_name = resolve_link_library_name(base_name, link_names, used_names)
                 used_names.add(link_name)
                 shutil.copyfile(src_path, lib_dst / f"{prefix}{link_name}.a")
+                component_archives.setdefault(folder.name, []).append(link_name)
+    return component_archives
 
 
 def get_requested_cli_targets():
@@ -482,6 +485,8 @@ if config.has_option("env:"+env["PIOENV"], "custom_component_remove"):
 if config.has_option("env:"+env["PIOENV"], "custom_sdkconfig"):
     flag_custom_sdkonfig = True
 if "espidf.custom_sdkconfig" in board:
+    flag_custom_sdkonfig = True
+if flag_custom_component_add:
     flag_custom_sdkonfig = True
 
 # Disable HybridCompile for espidf and arduino, espidf projects
@@ -990,7 +995,8 @@ def HandleArduinoIDFsettings(env):
         
         # Generate checksum for validation (maintains original logic)
         checksum = get_MD5_hash(checksum_source.strip() + mcu
-                                + board_memory_fingerprint(env, board))
+                                + board_memory_fingerprint(env, board)
+                                + _component_manager.custom_component_add_fingerprint(env))
         
         cleaned_flags = [flag.replace("'", "") for flag in idf_config_flags]
         custom_names = set()
@@ -1049,7 +1055,7 @@ def HandleArduinoIDFsettings(env):
     
     has_board_config = has_board_specific_config()
     
-    if not has_custom_config and not has_board_config:
+    if not has_custom_config and not has_board_config and not flag_custom_component_add:
         return
     
     if has_board_config and not has_custom_config:
@@ -3387,10 +3393,42 @@ if ("arduino" in env.subst("$PIOFRAMEWORK")) and ("espidf" not in env.subst("$PI
         # filename the duplicate is renamed with a numeric suffix (_2, _3, …),
         # mirroring the rename logic used by esp32-arduino-lib-builder's
         # copy-libs.sh so the package stays consistent.
-        copy_idf_component_archives(
+        component_archives = copy_idf_component_archives(
             lib_src, lib_dst,
             build_script=str(Path(arduino_libs) / chip_variant / "pioarduino-build.py"),
         )
+        try:
+            with open(Path(arduino_libs) / chip_variant / "custom_component_libs.json", "w", encoding="utf-8") as fp:
+                json.dump(component_archives, fp, indent=2)
+        except OSError as e:
+            print(f"Warning: Failed to write custom_component_libs.json: {e}")
+
+        managed_root = (Path(PROJECT_DIR) / "managed_components").resolve()
+        component_includes = {}
+        if managed_root.is_dir():
+            for t_cfg in target_configs.values():
+                for cg in t_cfg.get("compileGroups", []):
+                    for inc in cg.get("includes", []):
+                        inc_path_str = inc.get("path", "")
+                        if not inc_path_str:
+                            continue
+                        try:
+                            resolved_inc = Path(inc_path_str).resolve()
+                            rel = resolved_inc.relative_to(managed_root)
+                        except (OSError, ValueError):
+                            continue
+                        if rel.parts:
+                            if len(rel.parts) >= 2 and rel.parts[1] in ("examples", "demos", "test", "tests", "docs"):
+                                continue
+                            comp_key = rel.parts[0]
+                            inc_list = component_includes.setdefault(comp_key, [])
+                            if str(resolved_inc) not in inc_list:
+                                inc_list.append(str(resolved_inc))
+        try:
+            with open(Path(arduino_libs) / chip_variant / "custom_component_includes.json", "w", encoding="utf-8") as fp:
+                json.dump(component_includes, fp, indent=2)
+        except OSError as e:
+            print(f"Warning: Failed to write custom_component_includes.json: {e}")
 
         _replace_copy(str(Path(env_build) / "memory.ld"), str(Path(ld_dst) / "memory.ld"))
         _replace_copy(str(Path(env_build) / "sections.ld"), str(Path(ld_dst) / "sections.ld"))
@@ -3452,10 +3490,13 @@ if ("arduino" in env.subst("$PIOFRAMEWORK")) and ("espidf" not in env.subst("$PI
                 print("*** Original Arduino \"idf_component.yml\" restored ***")
             except (FileNotFoundError, PermissionError, OSError):
                 print("*** Original Arduino \"idf_component.yml\" couldnt be restored ***")
-            # Restore original pioarduino-build.py
+            # Restore temporary patches (e.g. LTO, picolibc, component removal) on both success and failure,
+            # then re-apply persistent custom_component_add entries if configured.
             from component_manager import ComponentManager
             component_manager = ComponentManager(env)
             component_manager.restore_pioarduino_build_py()
+            if flag_custom_component_add:
+                component_manager.apply_custom_component_add()
 
         # The child `pio run` already performs the full Arduino build in a
         # fully configured environment. Stop here to avoid re-running binary
