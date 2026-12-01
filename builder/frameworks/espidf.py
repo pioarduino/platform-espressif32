@@ -3403,6 +3403,31 @@ if ("arduino" in env.subst("$PIOFRAMEWORK")) and ("espidf" not in env.subst("$PI
         except OSError as e:
             print(f"Warning: Failed to write custom_component_libs.json: {e}")
 
+        managed_root = (Path(PROJECT_DIR) / "managed_components").resolve()
+        component_includes = {}
+        if managed_root.is_dir():
+            for t_cfg in target_configs.values():
+                for cg in t_cfg.get("compileGroups", []):
+                    for inc in cg.get("includes", []):
+                        inc_path_str = inc.get("path", "")
+                        if not inc_path_str:
+                            continue
+                        try:
+                            resolved_inc = Path(inc_path_str).resolve()
+                            rel = resolved_inc.relative_to(managed_root)
+                        except (OSError, ValueError):
+                            continue
+                        if rel.parts:
+                            comp_key = rel.parts[0]
+                            inc_list = component_includes.setdefault(comp_key, [])
+                            if str(resolved_inc) not in inc_list:
+                                inc_list.append(str(resolved_inc))
+        try:
+            with open(Path(arduino_libs) / chip_variant / "custom_component_includes.json", "w", encoding="utf-8") as fp:
+                json.dump(component_includes, fp, indent=2)
+        except OSError as e:
+            print(f"Warning: Failed to write custom_component_includes.json: {e}")
+
         _replace_copy(str(Path(env_build) / "memory.ld"), str(Path(ld_dst) / "memory.ld"))
         _replace_copy(str(Path(env_build) / "sections.ld"), str(Path(ld_dst) / "sections.ld"))
 

@@ -1605,6 +1605,13 @@ class ComponentManager:
         if not match:
             return []
 
+        cmake_vars: Dict[str, List[str]] = {}
+        for var_match in re.finditer(r'\bset\s*\(\s*([A-Za-z0-9_]+)\s+(.*?)\)', text, re.DOTALL):
+            var_name = var_match.group(1)
+            var_body = re.sub(r'#[^\n]*', '', var_match.group(2))
+            var_tokens = re.findall(r'"([^"]*)"|\'([^\']*)\'|([^\s()]+)', var_body)
+            cmake_vars[var_name] = [a or b or c for a, b, c in var_tokens]
+
         body = re.sub(r'#[^\n]*', '', match.group(1))
         tokens = re.findall(r'"([^"]*)"|\'([^\']*)\'|([^\s()]+)', body)
         flat_tokens = [a or b or c for a, b, c in tokens]
@@ -1615,13 +1622,23 @@ class ComponentManager:
             if tok in cls._CMAKE_REGISTER_KEYWORDS:
                 collecting = (tok == "INCLUDE_DIRS")
                 continue
-            if not collecting or "$" in tok:
+            if not collecting:
                 continue
-            resolved = (comp_dir / tok).resolve()
-            if resolved.is_dir():
-                resolved_str = str(resolved)
-                if resolved_str not in include_dirs:
-                    include_dirs.append(resolved_str)
+            expanded_tokens = [tok]
+            if "${" in tok:
+                var_ref = re.fullmatch(r'\$\{([A-Za-z0-9_]+)\}', tok)
+                if var_ref and var_ref.group(1) in cmake_vars:
+                    expanded_tokens = cmake_vars[var_ref.group(1)]
+                else:
+                    continue
+            for item in expanded_tokens:
+                if "$" in item:
+                    continue
+                resolved = (comp_dir / item).resolve()
+                if resolved.is_dir():
+                    resolved_str = str(resolved)
+                    if resolved_str not in include_dirs:
+                        include_dirs.append(resolved_str)
         return include_dirs
 
     @classmethod
@@ -1689,12 +1706,23 @@ class ComponentManager:
                 except (OSError, ValueError):
                     pass
 
+            component_includes_map: Dict[str, List[str]] = {}
+            includes_manifest = Path(self.config.arduino_libs_mcu) / "custom_component_includes.json"
+            if includes_manifest.is_file():
+                try:
+                    loaded = json.loads(includes_manifest.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        component_includes_map = loaded
+                except (OSError, ValueError):
+                    pass
+
             existing_libs = set(re.findall(r'["\']-l([A-Za-z0-9_.+-]+)["\']', content))
             include_paths: List[str] = []
             lib_flags: List[str] = []
 
             for comp in components:
-                for inc in self._collect_component_include_dirs(managed_dir / comp):
+                comp_includes = component_includes_map.get(comp) or self._collect_component_include_dirs(managed_dir / comp)
+                for inc in comp_includes:
                     if inc not in include_paths:
                         include_paths.append(inc)
                 archive_names = component_libs_map.get(comp) or [comp]

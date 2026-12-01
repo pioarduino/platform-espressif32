@@ -223,6 +223,36 @@ env.Append(
         self.assertIn(repr("-lacme__widget"), result)
         self.assertIn(repr("-lwidget_core"), result)
 
+    def test_expands_cmake_variables_and_uses_evaluated_includes_manifest(self):
+        comp_dir = self.managed_dir / "acme__varproto"
+        (comp_dir / "include").mkdir(parents=True)
+        (comp_dir / "protocol").mkdir(parents=True)
+        (comp_dir / "CMakeLists.txt").write_text(
+            'set(protocol_dir "protocol")\n'
+            'idf_component_register(INCLUDE_DIRS "include" ${protocol_dir})\n',
+            encoding="utf-8",
+        )
+
+        manager = self._make_manager("acme/varproto")
+        self.assertTrue(manager.apply_custom_component_add())
+
+        result = self.build_file.read_text(encoding="utf-8")
+        ast.parse(result)
+        self.assertIn(repr(str((comp_dir / "include").resolve())), result)
+        self.assertIn(repr(str((comp_dir / "protocol").resolve())), result)
+
+        # Also verify evaluated manifest overrides fallback
+        self.build_file.write_text(self.original, encoding="utf-8")
+        evaluated_dir = str((comp_dir / "generated_inc").resolve())
+        (comp_dir / "generated_inc").mkdir(parents=True)
+        (self.libs_mcu_dir / "custom_component_includes.json").write_text(
+            json.dumps({"acme__varproto": [evaluated_dir]}),
+            encoding="utf-8",
+        )
+        self.assertTrue(manager.apply_custom_component_add())
+        result2 = self.build_file.read_text(encoding="utf-8")
+        self.assertIn(repr(evaluated_dir), result2)
+
     def test_idempotent_when_applied_twice(self):
         lvgl_dir = self.managed_dir / "lvgl__lvgl"
         (lvgl_dir / "include").mkdir(parents=True)
@@ -261,6 +291,36 @@ env.Append(
         ast.parse(result)
         self.assertIn(repr("-lacme__widget"), result)
         self.assertIn(repr("-lwidget_core"), result)
+
+    def test_expands_cmake_variables_and_uses_evaluated_includes_manifest(self):
+        comp_dir = self.managed_dir / "acme__varproto"
+        (comp_dir / "include").mkdir(parents=True)
+        (comp_dir / "protocol").mkdir(parents=True)
+        (comp_dir / "CMakeLists.txt").write_text(
+            'set(protocol_dir "protocol")\n'
+            'idf_component_register(INCLUDE_DIRS "include" ${protocol_dir})\n',
+            encoding="utf-8",
+        )
+
+        manager = self._make_manager("acme/varproto")
+        self.assertTrue(manager.apply_custom_component_add())
+
+        result = self.build_file.read_text(encoding="utf-8")
+        ast.parse(result)
+        self.assertIn(repr(str((comp_dir / "include").resolve())), result)
+        self.assertIn(repr(str((comp_dir / "protocol").resolve())), result)
+
+        # Also verify evaluated manifest overrides fallback
+        self.build_file.write_text(self.original, encoding="utf-8")
+        evaluated_dir = str((comp_dir / "generated_inc").resolve())
+        (comp_dir / "generated_inc").mkdir(parents=True)
+        (self.libs_mcu_dir / "custom_component_includes.json").write_text(
+            json.dumps({"acme__varproto": [evaluated_dir]}),
+            encoding="utf-8",
+        )
+        self.assertTrue(manager.apply_custom_component_add())
+        result2 = self.build_file.read_text(encoding="utf-8")
+        self.assertIn(repr(evaluated_dir), result2)
 
 
 if __name__ == "__main__":
