@@ -7,7 +7,12 @@ from types import SimpleNamespace
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "builder" / "frameworks"))
-from component_manager import ComponentHandler, ComponentLogger, ComponentManager
+from component_manager import (
+    ComponentHandler,
+    ComponentLogger,
+    ComponentManager,
+    custom_component_add_fingerprint,
+)
 
 
 class FakeEnvironment:
@@ -190,6 +195,15 @@ env.Append(
         second = self.build_file.read_text(encoding="utf-8")
         self.assertEqual(first, second)
 
+    def test_custom_component_add_fingerprint(self):
+        self.assertEqual(custom_component_add_fingerprint(FakeEnvironment(None, self.project_dir)), "")
+        self.assertEqual(custom_component_add_fingerprint(FakeEnvironment("  \n ", self.project_dir)), "")
+        fp_v1 = custom_component_add_fingerprint(FakeEnvironment("lvgl/lvgl@8.3.0", self.project_dir))
+        fp_v2 = custom_component_add_fingerprint(FakeEnvironment("lvgl/lvgl@9.2.0", self.project_dir))
+        fp_ws = custom_component_add_fingerprint(FakeEnvironment("  lvgl/lvgl@8.3.0 \n ", self.project_dir))
+        self.assertEqual(fp_v1, fp_ws)
+        self.assertNotEqual(fp_v1, fp_v2)
+
     def test_idempotent_when_applied_twice(self):
         lvgl_dir = self.managed_dir / "lvgl__lvgl"
         (lvgl_dir / "include").mkdir(parents=True)
@@ -201,6 +215,15 @@ env.Append(
         self.assertTrue(manager.apply_custom_component_add())
         second = self.build_file.read_text(encoding="utf-8")
         self.assertEqual(first, second)
+
+    def test_custom_component_add_fingerprint(self):
+        self.assertEqual(custom_component_add_fingerprint(FakeEnvironment(None, self.project_dir)), "")
+        self.assertEqual(custom_component_add_fingerprint(FakeEnvironment("  \n ", self.project_dir)), "")
+        fp_v1 = custom_component_add_fingerprint(FakeEnvironment("lvgl/lvgl@8.3.0", self.project_dir))
+        fp_v2 = custom_component_add_fingerprint(FakeEnvironment("lvgl/lvgl@9.2.0", self.project_dir))
+        fp_ws = custom_component_add_fingerprint(FakeEnvironment("  lvgl/lvgl@8.3.0 \n ", self.project_dir))
+        self.assertEqual(fp_v1, fp_ws)
+        self.assertNotEqual(fp_v1, fp_v2)
 
 
 if __name__ == "__main__":

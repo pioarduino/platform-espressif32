@@ -57,6 +57,15 @@ def board_memory_fingerprint(env, board):
     return f"|{'PSRAM' in extra_flags}|{memory_type}|{psram_type}"
 
 
+def custom_component_add_fingerprint(env) -> str:
+    """Normalized custom_component_add value as a string for the HybridCompile checksum."""
+    raw = _project_option(env, "custom_component_add").strip()
+    if not raw:
+        return ""
+    normalized = "\n".join(line.strip() for line in raw.splitlines() if line.strip())
+    return f"|custom_component_add={normalized}"
+
+
 class ComponentManagerConfig:
     """
     Handles configuration and environment setup for component management.
