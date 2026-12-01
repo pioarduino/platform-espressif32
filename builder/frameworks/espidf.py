@@ -285,6 +285,7 @@ def copy_idf_component_archives(lib_src, lib_dst, build_script=None):
 
     link_names = read_link_library_names(build_script)
     used_names = set()
+    component_archives = {}
     for folder in sorted(lib_src.iterdir()):
         if not folder.is_dir():
             continue
@@ -325,6 +326,8 @@ def copy_idf_component_archives(lib_src, lib_dst, build_script=None):
                 link_name = resolve_link_library_name(base_name, link_names, used_names)
                 used_names.add(link_name)
                 shutil.copyfile(src_path, lib_dst / f"{prefix}{link_name}.a")
+                component_archives.setdefault(folder.name, []).append(link_name)
+    return component_archives
 
 
 def get_requested_cli_targets():
@@ -3390,10 +3393,15 @@ if ("arduino" in env.subst("$PIOFRAMEWORK")) and ("espidf" not in env.subst("$PI
         # filename the duplicate is renamed with a numeric suffix (_2, _3, …),
         # mirroring the rename logic used by esp32-arduino-lib-builder's
         # copy-libs.sh so the package stays consistent.
-        copy_idf_component_archives(
+        component_archives = copy_idf_component_archives(
             lib_src, lib_dst,
             build_script=str(Path(arduino_libs) / chip_variant / "pioarduino-build.py"),
         )
+        try:
+            with open(Path(arduino_libs) / chip_variant / "custom_component_libs.json", "w", encoding="utf-8") as fp:
+                json.dump(component_archives, fp, indent=2)
+        except OSError as e:
+            print(f"Warning: Failed to write custom_component_libs.json: {e}")
 
         _replace_copy(str(Path(env_build) / "memory.ld"), str(Path(ld_dst) / "memory.ld"))
         _replace_copy(str(Path(env_build) / "sections.ld"), str(Path(ld_dst) / "sections.ld"))
