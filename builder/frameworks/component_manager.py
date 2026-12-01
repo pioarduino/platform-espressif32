@@ -10,6 +10,7 @@ by the Arduino HybridCompile checksum.
 """
 
 import ast
+import json
 import os
 import shutil
 import re
@@ -1678,6 +1679,17 @@ class ComponentManager:
             managed_dir = Path(project_dir) / "managed_components"
             lib_dir = Path(self.config.arduino_libs_mcu) / "lib"
 
+            component_libs_map: Dict[str, List[str]] = {}
+            libs_manifest = Path(self.config.arduino_libs_mcu) / "custom_component_libs.json"
+            if libs_manifest.is_file():
+                try:
+                    loaded = json.loads(libs_manifest.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        component_libs_map = loaded
+                except (OSError, ValueError):
+                    pass
+
+            existing_libs = set(re.findall(r'["\']-l([A-Za-z0-9_.+-]+)["\']', content))
             include_paths: List[str] = []
             lib_flags: List[str] = []
 
@@ -1685,10 +1697,14 @@ class ComponentManager:
                 for inc in self._collect_component_include_dirs(managed_dir / comp):
                     if inc not in include_paths:
                         include_paths.append(inc)
-                if (lib_dir / f"lib{comp}.a").is_file():
-                    flag = f"-l{comp}"
-                    if flag not in lib_flags:
-                        lib_flags.append(flag)
+                archive_names = component_libs_map.get(comp) or [comp]
+                for archive_name in archive_names:
+                    if archive_name in existing_libs:
+                        continue
+                    if (lib_dir / f"lib{archive_name}.a").is_file():
+                        flag = f"-l{archive_name}"
+                        if flag not in lib_flags:
+                            lib_flags.append(flag)
 
             modified = False
 
