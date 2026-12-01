@@ -458,8 +458,12 @@ if ("arduino" in pioframework and "espidf" not in pioframework and
     component_manager = ComponentManager(env)
     component_manager.handle_component_settings()
 
-    # Create backup once if any build script patches are needed
-    needs_build_script_patch = flag_lto or has_picolibc_config() or flag_custom_component_add
+    # Handle custom_component_add include paths and libs persistently in pioarduino-build.py
+    if flag_custom_component_add:
+        component_manager.apply_custom_component_add()
+
+    # Create backup once if any temporary build script patches are needed
+    needs_build_script_patch = flag_lto or has_picolibc_config()
     if needs_build_script_patch:
         component_manager.backup_manager.backup_pioarduino_build_py()
 
@@ -473,14 +477,11 @@ if ("arduino" in pioframework and "espidf" not in pioframework and
     if has_picolibc_config():
         component_manager.apply_picolibc_flags()
 
-    # Handle custom_component_add include paths and libs if configured
-    if flag_custom_component_add:
-        component_manager.apply_custom_component_add()
-
-    silent_action = env.Action(component_manager.restore_pioarduino_build_py)
-    # silence scons command output
-    silent_action.strfunction = lambda target, source, env: ''
-    env.AddPostAction("checkprogsize", silent_action)
+    if needs_build_script_patch or flag_lib_ignore:
+        silent_action = env.Action(component_manager.restore_pioarduino_build_py)
+        # silence scons command output
+        silent_action.strfunction = lambda target, source, env: ''
+        env.AddPostAction("checkprogsize", silent_action)
 
     build_script_path = str(Path(FRAMEWORK_DIR) / "tools" / "pioarduino-build.py")
     SConscript(build_script_path)

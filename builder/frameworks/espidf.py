@@ -3452,10 +3452,15 @@ if ("arduino" in env.subst("$PIOFRAMEWORK")) and ("espidf" not in env.subst("$PI
                 print("*** Original Arduino \"idf_component.yml\" restored ***")
             except (FileNotFoundError, PermissionError, OSError):
                 print("*** Original Arduino \"idf_component.yml\" couldnt be restored ***")
-            # Restore original pioarduino-build.py
+            # Restore original pioarduino-build.py unless custom_component_add must persist
             from component_manager import ComponentManager
             component_manager = ComponentManager(env)
-            component_manager.restore_pioarduino_build_py()
+            if flag_custom_component_add:
+                backup_path = Path(component_manager.config.arduino_libs_mcu) / f"pioarduino-build.py.{component_manager.config.mcu}"
+                if backup_path.exists():
+                    backup_path.unlink()
+            else:
+                component_manager.restore_pioarduino_build_py()
 
         # The child `pio run` already performs the full Arduino build in a
         # fully configured environment. Stop here to avoid re-running binary
