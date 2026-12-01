@@ -483,6 +483,8 @@ if config.has_option("env:"+env["PIOENV"], "custom_sdkconfig"):
     flag_custom_sdkonfig = True
 if "espidf.custom_sdkconfig" in board:
     flag_custom_sdkonfig = True
+if flag_custom_component_add:
+    flag_custom_sdkonfig = True
 
 # Disable HybridCompile for espidf and arduino, espidf projects
 # HybridCompile is always "framework = arduino" !
@@ -1049,7 +1051,7 @@ def HandleArduinoIDFsettings(env):
     
     has_board_config = has_board_specific_config()
     
-    if not has_custom_config and not has_board_config:
+    if not has_custom_config and not has_board_config and not flag_custom_component_add:
         return
     
     if has_board_config and not has_custom_config:
