@@ -302,7 +302,7 @@ def has_picolibc_config():
 
 
 # Esp32 settings for solo1 and PSRAM
-if flag_custom_sdkconfig:
+if flag_custom_sdkconfig or flag_custom_component_add:
     if not env.get('BUILD_UNFLAGS'):  # Initialize if not set
         env['BUILD_UNFLAGS'] = []
 
