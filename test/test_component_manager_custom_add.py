@@ -1,0 +1,139 @@
+import ast
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "builder" / "frameworks"))
+from component_manager import ComponentHandler, ComponentLogger, ComponentManager
+
+
+class FakeEnvironment:
+    def __init__(self, custom_add, project_dir):
+        self.custom_add = custom_add
+        self.project_dir = str(project_dir)
+
+    def GetProjectOption(self, name, default=None):
+        return self.custom_add if name == "custom_component_add" else default
+
+    def subst(self, value):
+        if value == "$PIOFRAMEWORK":
+            return "arduino"
+        if value == "$PROJECT_DIR":
+            return self.project_dir
+        if value == "$PROJECT_SRC_DIR":
+            return str(Path(self.project_dir) / "src")
+        return value
+
+
+class TestCustomComponentAdd(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.project_dir = self.root / "project"
+        self.managed_dir = self.project_dir / "managed_components"
+        self.libs_mcu_dir = self.root / "libs" / "esp32"
+        self.lib_dir = self.libs_mcu_dir / "lib"
+        self.managed_dir.mkdir(parents=True)
+        self.lib_dir.mkdir(parents=True)
+
+        self.build_file = self.libs_mcu_dir / "pioarduino-build.py"
+        self.original = '''if "ZIGBEE_MODE_ZCZR" in flatten_cppdefines:
+    env.Append(
+        LIBS=[
+            "-lesp-zigbee-core.zczr.release",
+        ]
+    )
+
+env.Append(
+    CPPPATH=[
+        join(FRAMEWORK_SDK_DIR, "esp32", "include", "espressif__cjson", "cJSON"),
+    ],
+    LIBS=[
+        "-lespressif__cjson",
+        "-lc",
+    ],
+)
+'''
+        self.build_file.write_text(self.original, encoding="utf-8")
+
+    def _make_manager(self, custom_add):
+        env = FakeEnvironment(custom_add, self.project_dir)
+        manager = ComponentManager.__new__(ComponentManager)
+        manager.config = SimpleNamespace(
+            env=env,
+            arduino_libs_mcu=str(self.libs_mcu_dir),
+            arduino_framework_dir=None,
+            project_dir=str(self.project_dir),
+            project_src_dir=str(self.project_dir / "src"),
+            mcu="esp32",
+        )
+        manager.logger = ComponentLogger()
+        manager.component_handler = ComponentHandler(manager.config, manager.logger)
+        return manager
+
+    def test_adds_lvgl_paths_and_lib_to_main_libs(self):
+        lvgl_dir = self.managed_dir / "lvgl__lvgl"
+        (lvgl_dir / "include").mkdir(parents=True)
+        (lvgl_dir / "lvgl.h").write_text("// lvgl", encoding="utf-8")
+        (self.lib_dir / "liblvgl__lvgl.a").write_bytes(b"!<arch>\n" + b"0" * 32)
+
+        manager = self._make_manager("lvgl/lvgl@9.2.0")
+        self.assertTrue(manager.apply_custom_component_add())
+
+        result = self.build_file.read_text(encoding="utf-8")
+        ast.parse(result)
+
+        self.assertIn(f'"{lvgl_dir / "include"}"', result)
+        self.assertIn(f'"{lvgl_dir}"', result)
+        # Added to main LIBS, not Zigbee LIBS
+        zigbee_section, main_section = result.split("env.Append(", 1)
+        self.assertNotIn("-llvgl__lvgl", zigbee_section)
+        self.assertIn('"-llvgl__lvgl"', main_section)
+
+    def test_includes_transitive_dependency_and_skips_builtin(self):
+        # Built-in component already in pioarduino-build.py
+        cjson_dir = self.managed_dir / "espressif__cjson"
+        (cjson_dir / "cJSON").mkdir(parents=True)
+        (cjson_dir / "cJSON" / "cJSON.h").write_text("// cjson", encoding="utf-8")
+        (self.lib_dir / "libespressif__cjson.a").write_bytes(b"!<arch>\n" + b"0" * 32)
+
+        # Direct component + transitive dependency
+        port_dir = self.managed_dir / "espressif__esp_lvgl_port"
+        (port_dir / "include").mkdir(parents=True)
+        (self.lib_dir / "libespressif__esp_lvgl_port.a").write_bytes(b"!<arch>\n" + b"0" * 32)
+
+        lvgl_dir = self.managed_dir / "lvgl__lvgl"
+        (lvgl_dir / "include").mkdir(parents=True)
+        (self.lib_dir / "liblvgl__lvgl.a").write_bytes(b"!<arch>\n" + b"0" * 32)
+
+        manager = self._make_manager("espressif/esp_lvgl_port")
+        self.assertTrue(manager.apply_custom_component_add())
+
+        result = self.build_file.read_text(encoding="utf-8")
+        ast.parse(result)
+
+        self.assertIn('"-lespressif__esp_lvgl_port"', result)
+        self.assertIn('"-llvgl__lvgl"', result)
+        self.assertEqual(result.count('"-lespressif__cjson"'), 1)
+        self.assertIn(f'"{port_dir / "include"}"', result)
+        self.assertIn(f'"{lvgl_dir / "include"}"', result)
+
+    def test_idempotent_when_applied_twice(self):
+        lvgl_dir = self.managed_dir / "lvgl__lvgl"
+        (lvgl_dir / "include").mkdir(parents=True)
+        (self.lib_dir / "liblvgl__lvgl.a").write_bytes(b"!<arch>\n" + b"0" * 32)
+
+        manager = self._make_manager("lvgl/lvgl")
+        self.assertTrue(manager.apply_custom_component_add())
+        first = self.build_file.read_text(encoding="utf-8")
+        self.assertTrue(manager.apply_custom_component_add())
+        second = self.build_file.read_text(encoding="utf-8")
+        self.assertEqual(first, second)
+
+
+if __name__ == "__main__":
+    unittest.main()
