@@ -3418,6 +3418,8 @@ if ("arduino" in env.subst("$PIOFRAMEWORK")) and ("espidf" not in env.subst("$PI
                         except (OSError, ValueError):
                             continue
                         if rel.parts:
+                            if len(rel.parts) >= 2 and rel.parts[1] in ("examples", "demos", "test", "tests", "docs"):
+                                continue
                             comp_key = rel.parts[0]
                             inc_list = component_includes.setdefault(comp_key, [])
                             if str(resolved_inc) not in inc_list:

@@ -241,17 +241,28 @@ env.Append(
         self.assertIn(repr(str((comp_dir / "include").resolve())), result)
         self.assertIn(repr(str((comp_dir / "protocol").resolve())), result)
 
-        # Also verify evaluated manifest overrides fallback
+        # Also verify evaluated manifest overrides fallback, filters examples/demos, and ensures include/
         self.build_file.write_text(self.original, encoding="utf-8")
         evaluated_dir = str((comp_dir / "generated_inc").resolve())
         (comp_dir / "generated_inc").mkdir(parents=True)
+        (comp_dir / "examples").mkdir(parents=True)
+        (comp_dir / "demos").mkdir(parents=True)
         (self.libs_mcu_dir / "custom_component_includes.json").write_text(
-            json.dumps({"acme__varproto": [evaluated_dir]}),
+            json.dumps({
+                "acme__varproto": [
+                    evaluated_dir,
+                    str((comp_dir / "examples").resolve()),
+                    str((comp_dir / "demos").resolve()),
+                ]
+            }),
             encoding="utf-8",
         )
         self.assertTrue(manager.apply_custom_component_add())
         result2 = self.build_file.read_text(encoding="utf-8")
         self.assertIn(repr(evaluated_dir), result2)
+        self.assertIn(repr(str(comp_dir / "include")), result2)
+        self.assertNotIn("examples", result2)
+        self.assertNotIn("demos", result2)
 
     def test_idempotent_when_applied_twice(self):
         lvgl_dir = self.managed_dir / "lvgl__lvgl"
@@ -310,17 +321,28 @@ env.Append(
         self.assertIn(repr(str((comp_dir / "include").resolve())), result)
         self.assertIn(repr(str((comp_dir / "protocol").resolve())), result)
 
-        # Also verify evaluated manifest overrides fallback
+        # Also verify evaluated manifest overrides fallback, filters examples/demos, and ensures include/
         self.build_file.write_text(self.original, encoding="utf-8")
         evaluated_dir = str((comp_dir / "generated_inc").resolve())
         (comp_dir / "generated_inc").mkdir(parents=True)
+        (comp_dir / "examples").mkdir(parents=True)
+        (comp_dir / "demos").mkdir(parents=True)
         (self.libs_mcu_dir / "custom_component_includes.json").write_text(
-            json.dumps({"acme__varproto": [evaluated_dir]}),
+            json.dumps({
+                "acme__varproto": [
+                    evaluated_dir,
+                    str((comp_dir / "examples").resolve()),
+                    str((comp_dir / "demos").resolve()),
+                ]
+            }),
             encoding="utf-8",
         )
         self.assertTrue(manager.apply_custom_component_add())
         result2 = self.build_file.read_text(encoding="utf-8")
         self.assertIn(repr(evaluated_dir), result2)
+        self.assertIn(repr(str(comp_dir / "include")), result2)
+        self.assertNotIn("examples", result2)
+        self.assertNotIn("demos", result2)
 
 
 if __name__ == "__main__":
