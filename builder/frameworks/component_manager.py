@@ -1723,7 +1723,19 @@ class ComponentManager:
             lib_flags: List[str] = []
 
             for comp in components:
-                comp_includes = component_includes_map.get(comp) or self._collect_component_include_dirs(managed_dir / comp)
+                comp_dir = managed_dir / comp
+                if comp in component_includes_map:
+                    comp_includes = [
+                        inc for inc in component_includes_map[comp]
+                        if Path(inc).name not in self._IGNORED_COMPONENT_SUBDIRS
+                    ]
+                    inc_sub = comp_dir / "include"
+                    if inc_sub.is_dir():
+                        inc_sub_str = str(inc_sub)
+                        if inc_sub_str not in comp_includes and str(inc_sub.resolve()) not in comp_includes:
+                            comp_includes.append(inc_sub_str)
+                else:
+                    comp_includes = self._collect_component_include_dirs(comp_dir)
                 for inc in comp_includes:
                     if inc not in include_paths:
                         include_paths.append(inc)
