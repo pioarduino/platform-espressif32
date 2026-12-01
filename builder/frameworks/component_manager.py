@@ -10,7 +10,6 @@ by the Arduino HybridCompile checksum.
 """
 
 import ast
-import json
 import os
 import shutil
 import re
@@ -1540,6 +1539,12 @@ class ComponentManager:
                 names.append(fs_name)
         return names
 
+    _CMAKE_REGISTER_KEYWORDS = (
+        "SRCS", "SRC_DIRS", "EXCLUDE_SRCS", "INCLUDE_DIRS", "PRIV_INCLUDE_DIRS",
+        "REQUIRES", "PRIV_REQUIRES", "LDFRAGMENTS", "EMBED_FILES",
+        "EMBED_TXTFILES", "KCONFIG", "WHOLE_ARCHIVE",
+    )
+
     def _collect_added_components(self, content: str) -> List[str]:
         """Collect configured custom_component_add components and added transitive deps."""
         configured = self._get_custom_component_fs_names()
@@ -1548,9 +1553,8 @@ class ComponentManager:
 
         project_dir = getattr(self.config, "project_dir", None) or self.config.env.subst("$PROJECT_DIR")
         managed_dir = Path(project_dir) / "managed_components"
-        lib_dir = Path(self.config.arduino_libs_mcu) / "lib"
 
-        existing_libs = set(re.findall(r'"-l([A-Za-z0-9_.+-]+)"', content))
+        existing_libs = set(re.findall(r'["\']-l([A-Za-z0-9_.+-]+)["\']', content))
         components = list(configured)
 
         if managed_dir.is_dir():
@@ -1563,10 +1567,9 @@ class ComponentManager:
                 stripped = name[len("espressif__"):] if name.startswith("espressif__") else name
                 if name in existing_libs or stripped in existing_libs:
                     continue
-                if f'"{name}"' in content or f'"{stripped}"' in content:
+                if any(f"{q}{cand}{q}" in content for q in ('"', "'") for cand in (name, stripped)):
                     continue
-                if (lib_dir / f"lib{name}.a").is_file():
-                    components.append(name)
+                components.append(name)
 
         return components
 
@@ -1578,10 +1581,48 @@ class ComponentManager:
         )
 
     @classmethod
+    def _parse_cmake_include_dirs(cls, comp_dir: Path) -> List[str]:
+        """Extract literal INCLUDE_DIRS from a component's CMakeLists.txt."""
+        cmake_file = comp_dir / "CMakeLists.txt"
+        if not cmake_file.is_file():
+            return []
+        try:
+            text = cmake_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return []
+
+        match = re.search(r'\bidf_component_register\s*\((.*?)\)', text, re.DOTALL)
+        if not match:
+            return []
+
+        body = re.sub(r'#[^\n]*', '', match.group(1))
+        tokens = re.findall(r'"([^"]*)"|\'([^\']*)\'|([^\s()]+)', body)
+        flat_tokens = [a or b or c for a, b, c in tokens]
+
+        include_dirs: List[str] = []
+        collecting = False
+        for tok in flat_tokens:
+            if tok in cls._CMAKE_REGISTER_KEYWORDS:
+                collecting = (tok == "INCLUDE_DIRS")
+                continue
+            if not collecting or "$" in tok:
+                continue
+            resolved = (comp_dir / tok).resolve()
+            if resolved.is_dir():
+                resolved_str = str(resolved)
+                if resolved_str not in include_dirs:
+                    include_dirs.append(resolved_str)
+        return include_dirs
+
+    @classmethod
     def _collect_component_include_dirs(cls, comp_dir: Path) -> List[str]:
         """Collect include directories for a managed IDF component."""
         if not comp_dir.is_dir():
             return []
+
+        cmake_includes = cls._parse_cmake_include_dirs(comp_dir)
+        if cmake_includes:
+            return cmake_includes
 
         include_dirs: List[str] = []
         inc_sub = comp_dir / "include"
@@ -1647,9 +1688,9 @@ class ComponentManager:
                 if cpppath_match:
                     insert_pos = cpppath_match.end()
                     new_entries = "".join(
-                        f"\n        {json.dumps(inc)},"
+                        f"\n        {repr(inc)},"
                         for inc in include_paths
-                        if json.dumps(inc) not in content
+                        if repr(inc) not in content
                     )
                     if new_entries:
                         content = content[:insert_pos] + new_entries + content[insert_pos:]
@@ -1663,9 +1704,9 @@ class ComponentManager:
                 if libs_match:
                     insert_pos = libs_match.end()
                     new_entries = "".join(
-                        f"\n        {json.dumps(flag)},"
+                        f"\n        {repr(flag)},"
                         for flag in lib_flags
-                        if json.dumps(flag) not in content[insert_pos:]
+                        if repr(flag) not in content[insert_pos:]
                     )
                     if new_entries:
                         content = content[:insert_pos] + new_entries + content[insert_pos:]

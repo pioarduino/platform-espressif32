@@ -87,12 +87,12 @@ env.Append(
         result = self.build_file.read_text(encoding="utf-8")
         ast.parse(result)
 
-        self.assertIn(f'"{lvgl_dir / "include"}"', result)
-        self.assertIn(f'"{lvgl_dir}"', result)
+        self.assertIn(repr(str(lvgl_dir / "include")), result)
+        self.assertIn(repr(str(lvgl_dir)), result)
         # Added to main LIBS, not Zigbee LIBS
         zigbee_section, main_section = result.split("env.Append(", 1)
         self.assertNotIn("-llvgl__lvgl", zigbee_section)
-        self.assertIn('"-llvgl__lvgl"', main_section)
+        self.assertIn(repr("-llvgl__lvgl"), main_section)
 
     def test_includes_transitive_dependency_and_skips_builtin(self):
         # Built-in component already in pioarduino-build.py
@@ -116,11 +116,79 @@ env.Append(
         result = self.build_file.read_text(encoding="utf-8")
         ast.parse(result)
 
-        self.assertIn('"-lespressif__esp_lvgl_port"', result)
-        self.assertIn('"-llvgl__lvgl"', result)
+        self.assertIn(repr("-lespressif__esp_lvgl_port"), result)
+        self.assertIn(repr("-llvgl__lvgl"), result)
         self.assertEqual(result.count('"-lespressif__cjson"'), 1)
-        self.assertIn(f'"{port_dir / "include"}"', result)
-        self.assertIn(f'"{lvgl_dir / "include"}"', result)
+        self.assertIn(repr(str(port_dir / "include")), result)
+        self.assertIn(repr(str(lvgl_dir / "include")), result)
+
+    def test_retains_header_only_dependency_without_archive(self):
+        types_dir = self.managed_dir / "acme__types"
+        (types_dir / "include").mkdir(parents=True)
+        (types_dir / "include" / "types.h").write_text("// types", encoding="utf-8")
+
+        port_dir = self.managed_dir / "espressif__esp_lvgl_port"
+        (port_dir / "include").mkdir(parents=True)
+        (self.lib_dir / "libespressif__esp_lvgl_port.a").write_bytes(b"!<arch>\n" + b"0" * 32)
+
+        manager = self._make_manager("espressif/esp_lvgl_port")
+        self.assertTrue(manager.apply_custom_component_add())
+
+        result = self.build_file.read_text(encoding="utf-8")
+        ast.parse(result)
+
+        self.assertIn(repr(str(types_dir / "include")), result)
+        self.assertNotIn("-lacme__types", result)
+        self.assertIn(repr("-lespressif__esp_lvgl_port"), result)
+
+    def test_uses_cmake_include_dirs_metadata_when_present(self):
+        comp_dir = self.managed_dir / "acme__proto"
+        (comp_dir / "include").mkdir(parents=True)
+        (comp_dir / "protocol").mkdir(parents=True)
+        (comp_dir / "CMakeLists.txt").write_text(
+            'idf_component_register(SRCS "a.c" INCLUDE_DIRS "include" "protocol" PRIV_INCLUDE_DIRS "priv")\n',
+            encoding="utf-8",
+        )
+        (self.lib_dir / "libacme__proto.a").write_bytes(b"!<arch>\n" + b"0" * 32)
+
+        manager = self._make_manager("acme/proto")
+        self.assertTrue(manager.apply_custom_component_add())
+
+        result = self.build_file.read_text(encoding="utf-8")
+        ast.parse(result)
+
+        self.assertIn(repr(str((comp_dir / "include").resolve())), result)
+        self.assertIn(repr(str((comp_dir / "protocol").resolve())), result)
+        self.assertNotIn("acme__proto/priv", result)
+
+    def test_preserves_unicode_paths_and_deduplicates(self):
+        unicode_project = self.root / "proj_ümlaut"
+        managed = unicode_project / "managed_components"
+        comp_dir = managed / "acme__uni"
+        (comp_dir / "include").mkdir(parents=True)
+
+        env = FakeEnvironment("acme/uni", unicode_project)
+        manager = ComponentManager.__new__(ComponentManager)
+        manager.config = SimpleNamespace(
+            env=env,
+            arduino_libs_mcu=str(self.libs_mcu_dir),
+            arduino_framework_dir=None,
+            project_dir=str(unicode_project),
+            project_src_dir=str(unicode_project / "src"),
+            mcu="esp32",
+        )
+        manager.logger = ComponentLogger()
+        manager.component_handler = ComponentHandler(manager.config, manager.logger)
+
+        self.assertTrue(manager.apply_custom_component_add())
+        first = self.build_file.read_text(encoding="utf-8")
+        ast.parse(first)
+        self.assertIn(repr(str(comp_dir / "include")), first)
+        self.assertIn("proj_ümlaut", first)
+
+        self.assertTrue(manager.apply_custom_component_add())
+        second = self.build_file.read_text(encoding="utf-8")
+        self.assertEqual(first, second)
 
     def test_idempotent_when_applied_twice(self):
         lvgl_dir = self.managed_dir / "lvgl__lvgl"
