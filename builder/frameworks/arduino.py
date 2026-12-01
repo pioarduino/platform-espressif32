@@ -238,6 +238,10 @@ if config.has_option(current_env_section, "lib_ignore"):
 if config.has_option(current_env_section, "custom_component_remove"):
     flag_custom_component_remove = True
 
+# Custom Component add check
+if config.has_option(current_env_section, "custom_component_add"):
+    flag_custom_component_add = True
+
 # Custom SDKConfig check
 if config.has_option(current_env_section, "custom_sdkconfig"):
     entry_custom_sdkconfig = env.GetProjectOption("custom_sdkconfig")
@@ -455,7 +459,7 @@ if ("arduino" in pioframework and "espidf" not in pioframework and
     component_manager.handle_component_settings()
 
     # Create backup once if any build script patches are needed
-    needs_build_script_patch = flag_lto or has_picolibc_config()
+    needs_build_script_patch = flag_lto or has_picolibc_config() or flag_custom_component_add
     if needs_build_script_patch:
         component_manager.backup_manager.backup_pioarduino_build_py()
 
@@ -468,6 +472,10 @@ if ("arduino" in pioframework and "espidf" not in pioframework and
     # Handle picolibc flags if picolibc is configured
     if has_picolibc_config():
         component_manager.apply_picolibc_flags()
+
+    # Handle custom_component_add include paths and libs if configured
+    if flag_custom_component_add:
+        component_manager.apply_custom_component_add()
 
     silent_action = env.Action(component_manager.restore_pioarduino_build_py)
     # silence scons command output
