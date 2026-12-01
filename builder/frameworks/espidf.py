@@ -992,7 +992,8 @@ def HandleArduinoIDFsettings(env):
         
         # Generate checksum for validation (maintains original logic)
         checksum = get_MD5_hash(checksum_source.strip() + mcu
-                                + board_memory_fingerprint(env, board))
+                                + board_memory_fingerprint(env, board)
+                                + _component_manager.custom_component_add_fingerprint(env))
         
         cleaned_flags = [flag.replace("'", "") for flag in idf_config_flags]
         custom_names = set()
@@ -3454,15 +3455,13 @@ if ("arduino" in env.subst("$PIOFRAMEWORK")) and ("espidf" not in env.subst("$PI
                 print("*** Original Arduino \"idf_component.yml\" restored ***")
             except (FileNotFoundError, PermissionError, OSError):
                 print("*** Original Arduino \"idf_component.yml\" couldnt be restored ***")
-            # Restore original pioarduino-build.py unless custom_component_add must persist
+            # Restore temporary patches (e.g. LTO, picolibc, component removal) on both success and failure,
+            # then re-apply persistent custom_component_add entries if configured.
             from component_manager import ComponentManager
             component_manager = ComponentManager(env)
+            component_manager.restore_pioarduino_build_py()
             if flag_custom_component_add:
-                backup_path = Path(component_manager.config.arduino_libs_mcu) / f"pioarduino-build.py.{component_manager.config.mcu}"
-                if backup_path.exists():
-                    backup_path.unlink()
-            else:
-                component_manager.restore_pioarduino_build_py()
+                component_manager.apply_custom_component_add()
 
         # The child `pio run` already performs the full Arduino build in a
         # fully configured environment. Stop here to avoid re-running binary

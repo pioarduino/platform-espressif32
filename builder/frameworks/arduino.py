@@ -36,7 +36,7 @@ from platformio import fs
 from platformio.package.manager.tool import ToolPackageManager
 from platformio.compat import IS_WINDOWS
 
-from component_manager import board_memory_fingerprint
+from component_manager import board_memory_fingerprint, custom_component_add_fingerprint
 
 # Constants for better performance
 UNICORE_FLAGS = {
@@ -356,7 +356,8 @@ def matching_custom_sdkconfig():
                 cust_sdk_is_present = True
                 custom_options = entry_custom_sdkconfig
                 expected_hash = get_MD5_hash(custom_options.strip() + mcu
-                                             + board_memory_fingerprint(env, board))
+                                             + board_memory_fingerprint(env, board)
+                                             + custom_component_add_fingerprint(env))
                 if line.split("__")[1].strip() == expected_hash:
                     return True, cust_sdk_is_present
     except (IOError, IndexError):
@@ -464,13 +465,6 @@ if ("arduino" in pioframework and "espidf" not in pioframework and
 
     # Handle custom_component_add include paths and libs persistently in pioarduino-build.py
     if flag_custom_component_add:
-        managed_dir = Path(project_dir) / "managed_components"
-        missing_components = [
-            comp for comp in component_manager._get_custom_component_fs_names()
-            if not (managed_dir / comp).is_dir()
-        ]
-        if missing_components:
-            call_compile_libs()
         component_manager.apply_custom_component_add()
 
     # Create backup once if any temporary build script patches are needed
