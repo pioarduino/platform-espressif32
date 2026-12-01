@@ -1672,6 +1672,14 @@ class ComponentManager:
 
         return include_dirs
 
+    @classmethod
+    def _is_ignored_component_include(cls, inc: str, comp_dir: Path) -> bool:
+        try:
+            rel = Path(inc).resolve().relative_to(comp_dir.resolve())
+        except (OSError, ValueError):
+            return False
+        return bool(rel.parts) and rel.parts[0] in cls._IGNORED_COMPONENT_SUBDIRS
+
     def apply_custom_component_add(self) -> bool:
         """
         Add include paths and linker flags for custom_component_add components
@@ -1727,7 +1735,7 @@ class ComponentManager:
                 if comp in component_includes_map:
                     comp_includes = [
                         inc for inc in component_includes_map[comp]
-                        if Path(inc).name not in self._IGNORED_COMPONENT_SUBDIRS
+                        if not self._is_ignored_component_include(inc, comp_dir)
                     ]
                     inc_sub = comp_dir / "include"
                     if inc_sub.is_dir():
