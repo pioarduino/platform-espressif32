@@ -595,12 +595,17 @@ class Espressif32Platform(PlatformBase):
     ) -> None:
         """Configure ESP-IDF framework based on custom sdkconfig settings."""
         custom_sdkconfig = variables.get("custom_sdkconfig")
+        custom_component_add = variables.get("custom_component_add")
         board_sdkconfig = variables.get(
             "board_espidf.custom_sdkconfig",
             board_config.get("espidf.custom_sdkconfig", "")
         )
 
-        if custom_sdkconfig is not None or len(str(board_sdkconfig)) > 3:
+        if (
+            custom_sdkconfig is not None
+            or (custom_component_add is not None and str(custom_component_add).strip())
+            or len(str(board_sdkconfig)) > 3
+        ):
             frameworks.append("espidf")
             safe_remove_directory_pattern(Path(self.packages_dir), f"framework-espidf@*")
             safe_remove_directory_pattern(Path(self.packages_dir), f"framework-espidf.*")
