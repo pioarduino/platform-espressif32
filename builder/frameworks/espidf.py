@@ -114,6 +114,11 @@ flag_custom_sdkonfig = False
 flag_custom_component_add = False
 flag_custom_component_remove = False
 
+# Raw `build_flags` from platformio.ini. In HybridCompile mode these are
+# stripped from the per-component build envs so they don't leak into the
+# ESP-IDF compile run.
+hybrid_compile_build_flags = None
+
 IDF_ENV_VERSION = "1.0.0"
 _framework_pkg_dir = platform.get_package_dir("framework-espidf")
 if not _framework_pkg_dir or not os.path.isdir(_framework_pkg_dir):
@@ -1124,6 +1129,7 @@ if flag_custom_sdkonfig == True and "arduino" in env.subst("$PIOFRAMEWORK") and 
     if not bool(os.path.exists(str(Path(PROJECT_DIR) / ".dummy"))):
         shutil.copytree(LIB_SOURCE, str(Path(PROJECT_DIR) / ".dummy"))
     PROJECT_SRC_DIR = str(Path(PROJECT_DIR) / ".dummy")
+    hybrid_compile_build_flags = env.get("BUILD_FLAGS")
     env.Replace(
         PROJECT_SRC_DIR=PROJECT_SRC_DIR,
         BUILD_FLAGS="",
@@ -2000,6 +2006,8 @@ def prepare_build_envs(config, default_env, debug_allowed=True):
         defines = extract_defines(cg)
         compile_commands = cg.get("compileCommandFragments", [])
         build_env = default_env.Clone()
+        if hybrid_compile_build_flags:
+            build_env.ProcessUnFlags(hybrid_compile_build_flags)
         build_env.SetOption("implicit_cache", 1)
         cc_idx = 0
         while cc_idx < len(compile_commands):
