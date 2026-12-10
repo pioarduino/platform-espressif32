@@ -1159,16 +1159,17 @@ def get_project_lib_includes(env):
 
     return paths
 
-def is_cmake_reconfigure_required(cmake_api_reply_dir):
-    cmake_cache_file = str(Path(BUILD_DIR) / "CMakeCache.txt")
+def is_cmake_reconfigure_required(cmake_api_reply_dir, build_dir):
+    cmake_cache_file = str(Path(build_dir) / "CMakeCache.txt")
+    cmake_configure_stamp = str(Path(build_dir) / ".pio-cmake-configure-stamp")
     cmake_txt_files = [
         str(Path(PROJECT_DIR) / "CMakeLists.txt"),
         str(Path(PROJECT_SRC_DIR) / "CMakeLists.txt"),
     ]
-    cmake_preconf_dir = str(Path(BUILD_DIR) / "config")
+    cmake_preconf_dir = str(Path(build_dir) / "config")
     default_sdk_config = str(Path(PROJECT_DIR) / "sdkconfig.defaults")
     idf_deps_lock = str(Path(PROJECT_DIR) / "dependencies.lock")
-    ninja_buildfile = str(Path(BUILD_DIR) / "build.ninja")
+    ninja_buildfile = str(Path(build_dir) / "build.ninja")
 
     for d in (cmake_api_reply_dir, cmake_preconf_dir):
         if not os.path.isdir(d) or not os.listdir(d):
@@ -1177,20 +1178,22 @@ def is_cmake_reconfigure_required(cmake_api_reply_dir):
         return True
     if not os.path.isfile(ninja_buildfile):
         return True
+    if not os.path.isfile(cmake_configure_stamp):
+        return True
     if not os.path.isfile(SDKCONFIG_PATH) or os.path.getmtime(
         SDKCONFIG_PATH
-    ) > os.path.getmtime(cmake_cache_file):
+    ) > os.path.getmtime(cmake_configure_stamp):
         return True
     if os.path.isfile(default_sdk_config) and os.path.getmtime(
         default_sdk_config
-    ) > os.path.getmtime(cmake_cache_file):
+    ) > os.path.getmtime(cmake_configure_stamp):
         return True
     if os.path.isfile(idf_deps_lock) and os.path.getmtime(
         idf_deps_lock
-    ) > os.path.getmtime(ninja_buildfile):
+    ) > os.path.getmtime(cmake_configure_stamp):
         return True
     if any(
-        os.path.getmtime(f) > os.path.getmtime(cmake_cache_file)
+        os.path.getmtime(f) > os.path.getmtime(cmake_configure_stamp)
         for f in cmake_txt_files + [cmake_preconf_dir, FRAMEWORK_DIR]
     ):
         return True
@@ -1271,7 +1274,8 @@ def get_cmake_code_model(src_dir, build_dir, extra_args=None):
     if not is_proper_idf_project():
         create_default_project_files()
 
-    if is_cmake_reconfigure_required(cmake_api_reply_dir):
+    reconfigure_required = is_cmake_reconfigure_required(cmake_api_reply_dir, build_dir)
+    if reconfigure_required:
         run_cmake(src_dir, build_dir, extra_args)
 
     if not os.path.isdir(cmake_api_reply_dir) or not os.listdir(cmake_api_reply_dir):
@@ -1288,6 +1292,9 @@ def get_cmake_code_model(src_dir, build_dir, extra_args=None):
     if codemodel.get("version", {}).get("major") != 2:
         sys.stderr.write("Error: Unsupported CMake codemodel version (need major=2)\n")
         env.Exit(1)
+    if reconfigure_required:
+        # CMake may leave CMakeCache.txt unchanged after a successful configure.
+        Path(build_dir, ".pio-cmake-configure-stamp").touch()
     return codemodel
 
 
