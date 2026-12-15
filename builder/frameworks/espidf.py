@@ -3100,6 +3100,18 @@ project_config = target_configs.get(project_target_name, {})
 default_config = target_configs.get(default_config_name, {})
 project_defines = get_app_defines(project_config)
 project_flags = get_app_flags(project_config, default_config)
+
+# LTO flags are scoped per-component via compileCommandFragments; do not let
+# the project's -flto leak into the global env and override per-component
+# exclusions (LDFRAGMENTS / NO_LTO) in prepare_build_envs(). LTO-compiling
+# fragment-placed components would otherwise produce .dram1.N section-type
+# conflicts at link time.
+for _lto_key in ("ASPPFLAGS", "CFLAGS", "CXXFLAGS"):
+    project_flags[_lto_key] = [
+        _f for _f in project_flags.get(_lto_key, [])
+        if not (isinstance(_f, str) and _f.startswith("-flto"))
+    ]
+
 link_args = extract_link_args(elf_config)
 
 # Merge compile flags (including response file contents like -mlongcalls
