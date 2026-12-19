@@ -38,6 +38,7 @@ else:
     del _lzma
 
 import fnmatch
+import hashlib
 import importlib.util
 import json
 import logging
@@ -46,6 +47,7 @@ import requests
 import shutil
 import struct
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Union
@@ -1035,7 +1037,7 @@ class Espressif32Platform(PlatformBase):
             "end",
         ]
 
-    def _get_rom_elf_gdb_cmds(self, mcu: str) -> List[str]:
+    def _get_rom_elf_gdb_cmds(self, mcu: str, work_dir: Optional[Path] = None) -> List[str]:
         """
         Generate a GDB command sequence that automatically selects and loads ROM ELF symbols for the given MCU.
         
@@ -1044,6 +1046,8 @@ class Espressif32Platform(PlatformBase):
         
         Parameters:
             mcu (str): MCU identifier used to look up ROM entries in misc/roms.json.
+            work_dir (Path | None): writable directory for ROM ELF copies that GDB can disassemble
+                application code with (see `_rom_elf_for_gdb`). Without it the installed files are loaded.
         
         Returns:
             A list of GDB command strings that implement the ROM selection and loading hook; an empty list
@@ -1071,18 +1075,122 @@ class Espressif32Platform(PlatformBase):
             rom_elfs_path += "/"
 
         entries = roms[mcu]
+        rom_paths = {}
+        if work_dir is not None:
+            for entry in entries:
+                rom_file = f"{mcu}_rev{entry['rev']}_rom.elf"
+                rom_paths[rom_file] = self._rom_elf_for_gdb(Path(rom_elfs_dir) / rom_file, work_dir)
         cmds = [
             "define target hookpost-extended-remote",
             "set confirm off",
         ]
         cmds.extend(
-            self._build_rom_elf_conditions(entries, mcu, rom_elfs_path, depth=1)
+            self._build_rom_elf_conditions(entries, mcu, rom_elfs_path, depth=1, rom_paths=rom_paths)
         )
         cmds.extend([
             "set confirm on",
             "end",
         ])
         return cmds
+
+    # ROM ELF sections that hold no code but are placed at application code addresses
+    _ROM_ELF_NOLOAD_SECTIONS = (b".eh_frame", b".eh_frame_hdr")
+
+    @classmethod
+    def _rom_elf_for_gdb(cls, rom_elf: Path, work_dir: Path) -> str:
+        """
+        Return the path of the ROM ELF that GDB should load for `rom_elf`.
+        
+        Some ROM ELFs (for example esp32c6, esp32h2 and esp32p4) place `.eh_frame` and
+        `.eh_frame_hdr` as loaded sections at the start of the application's flash code
+        addresses. GDB then treats application code there as data of the ROM ELF, and its
+        disassembler prints `.word` instead of instructions. This writes a copy in which those
+        two sections are not loaded (SHF_ALLOC cleared) and returns its path. Symbols and code
+        sections are unchanged.
+
+        The copy goes to `work_dir/<hash of its contents>/`, so a different installed ROM ELF
+        gets a different path and two projects never overwrite each other's copy. The patched
+        bytes are rebuilt from the installed file on every call; an existing copy with the
+        same bytes is reused, otherwise it is written through a temporary file that replaces
+        it in one step, so a failed write never leaves a partial copy behind. `work_dir` must
+        not be inside the build folder, which PlatformIO may delete after this runs. On any
+        problem, or when no section needs a change, the source path is returned.
+        
+        Parameters:
+            rom_elf (Path): installed ROM ELF file.
+            work_dir (Path): writable directory for copies, outside the build folder.
+        
+        Returns:
+            str: unix-style path of the file to load.
+        """
+        # Fallback if anything below fails; resolving can fail too (symlink loop)
+        source = to_unix_path(os.path.abspath(str(rom_elf)))
+        try:
+            source = to_unix_path(str(rom_elf.resolve()))
+            data = bytearray(rom_elf.read_bytes())
+            if not cls._clear_alloc_flags(data, cls._ROM_ELF_NOLOAD_SECTIONS):
+                return source
+            data = bytes(data)
+            target_dir = work_dir / hashlib.sha256(data).hexdigest()[:16]
+            target = target_dir / rom_elf.name
+            if not (target.is_file() and target.read_bytes() == data):
+                target_dir.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(dir=str(target_dir), prefix=f".{rom_elf.name}.", suffix=".tmp")
+                try:
+                    with os.fdopen(fd, "wb") as tmp:
+                        tmp.write(data)
+                    os.replace(tmp_name, target)
+                except BaseException:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+            return to_unix_path(str(target.resolve()))
+        except (OSError, ValueError, IndexError, OverflowError, RuntimeError, struct.error) as exc:
+            logger.debug(f"Using unmodified ROM ELF {rom_elf.name}: {exc}")
+            return source
+
+    @staticmethod
+    def _clear_alloc_flags(data: bytearray, section_names: tuple) -> bool:
+        """
+        Clear SHF_ALLOC on the named sections of an ELF image, in place.
+        
+        Parameters:
+            data (bytearray): complete ELF file contents.
+            section_names (tuple): section names as bytes.
+        
+        Returns:
+            bool: True if at least one section was changed.
+        
+        Raises:
+            ValueError: if `data` is not an ELF file.
+        """
+        if len(data) < 0x34 or data[:4] != b"\x7fELF":
+            raise ValueError("not an ELF file")
+        is64 = data[4] == 2
+        if is64 and len(data) < 0x40:
+            raise ValueError("truncated ELF header")
+        order = "<" if data[5] == 1 else ">"
+        word = "Q" if is64 else "I"
+        shoff = struct.unpack_from(order + word, data, 0x28 if is64 else 0x20)[0]
+        shentsize, shnum, shstrndx = struct.unpack_from(order + "HHH", data, 0x3A if is64 else 0x2E)
+        flags_at = 8
+        offset_at = 24 if is64 else 16
+        strtab = struct.unpack_from(order + word, data, shoff + shstrndx * shentsize + offset_at)[0]
+        shf_alloc = 0x2
+        changed = False
+        for index in range(shnum):
+            header = shoff + index * shentsize
+            name_at = strtab + struct.unpack_from(order + "I", data, header)[0]
+            name = bytes(data[name_at:data.index(b"\0", name_at)])
+            if name not in section_names:
+                continue
+            flags = struct.unpack_from(order + word, data, header + flags_at)[0]
+            if flags & shf_alloc:
+                struct.pack_into(order + word, data, header + flags_at, flags & ~shf_alloc)
+                changed = True
+        return changed
 
     @staticmethod
     def _rom_date_condition(date_addr: int, date_str: str) -> str:
@@ -1107,7 +1215,8 @@ class Espressif32Platform(PlatformBase):
 
     @classmethod
     def _build_rom_elf_conditions(
-        cls, entries: list, mcu: str, rom_dir: str, depth: int
+        cls, entries: list, mcu: str, rom_dir: str, depth: int,
+        rom_paths: Optional[Dict[str, str]] = None,
     ) -> List[str]:
         """
         Build a list of GDB conditional command strings that load ROM ELF symbols based on ROM revision.
@@ -1118,6 +1227,7 @@ class Espressif32Platform(PlatformBase):
             mcu (str): MCU identifier used to form ROM ELF filenames.
             rom_dir (str): Directory path (may include trailing slash) where ROM ELF files reside.
             depth (int): Current recursion depth used to compute indentation for nested blocks.
+            rom_paths (dict | None): ROM ELF file name to the path to load instead of `rom_dir` + name.
         
         Returns:
             List[str]: A sequence of GDB command lines forming nested if/else/end blocks that
@@ -1129,7 +1239,7 @@ class Espressif32Platform(PlatformBase):
         entry = entries[0]
         addr = int(entry["build_date_str_addr"], 16)
         rom_file = f"{mcu}_rev{entry['rev']}_rom.elf"
-        rom_path = f"{rom_dir}{rom_file}"
+        rom_path = (rom_paths or {}).get(rom_file, f"{rom_dir}{rom_file}")
         lines = [
             f"{indent}{cls._rom_date_condition(addr, entry['build_date_str'])}",
             f'{indent}  add-symbol-file "{rom_path}"',
@@ -1137,7 +1247,7 @@ class Espressif32Platform(PlatformBase):
         if len(entries) > 1:
             lines.append(f"{indent}else")
             lines.extend(
-                cls._build_rom_elf_conditions(entries[1:], mcu, rom_dir, depth + 1)
+                cls._build_rom_elf_conditions(entries[1:], mcu, rom_dir, depth + 1, rom_paths)
             )
         else:
             lines.append(f"{indent}else")
@@ -1282,6 +1392,13 @@ class Espressif32Platform(PlatformBase):
         extra_cmds = []
         if self._gdb_has_python(mcu):
             extra_cmds.extend(self._get_freertos_gdb_cmds())
-        extra_cmds.extend(self._get_rom_elf_gdb_cmds(mcu))
+        # Not the build folder: PlatformIO runs this before its pre-debug build, which deletes
+        # the build folder when the project checksum changed.
+        try:
+            rom_work_dir = Path(debug_config.project_config.get("platformio", "cache_dir")) / "esp-rom-elfs"
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.debug(f"No cache folder for ROM ELF copies: {exc}")
+            rom_work_dir = None
+        extra_cmds.extend(self._get_rom_elf_gdb_cmds(mcu, rom_work_dir))
         for i, cmd in enumerate(extra_cmds):
             tool_init_cmds.insert(insert_idx + i, cmd)
