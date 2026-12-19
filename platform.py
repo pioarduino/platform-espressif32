@@ -953,9 +953,18 @@ class Espressif32Platform(PlatformBase):
                 "   monitor reset",
                 "end",
             ]
+            # GDB reads the target's memory map (where flash code is) only when it
+            # connects. When $LOAD_CMDS flashed an app, reconnect so GDB sees the new
+            # app's flash mapping; otherwise breakpoints in its flash code may not work
+            # if the board held no app or a different one at the first connect.
             init_cmds.extend([
+                "set $pio_loaded = 0",
                 "target extended-remote $DEBUG_PORT",
                 "$LOAD_CMDS",
+                "if $pio_loaded",
+                "   disconnect",
+                "   target extended-remote $DEBUG_PORT",
+                "end",
                 "pio_reset_halt_target",
                 "$INIT_BREAK",
             ])
@@ -1080,8 +1089,13 @@ class Espressif32Platform(PlatformBase):
             for entry in entries:
                 rom_file = f"{mcu}_rev{entry['rev']}_rom.elf"
                 rom_paths[rom_file] = self._rom_elf_for_gdb(Path(rom_elfs_dir) / rom_file, work_dir)
+        # The hook runs on every `target extended-remote`, including the reconnect
+        # after flashing; load the ROM ELF only once.
         cmds = [
+            "set $pio_rom_loaded = 0",
             "define target hookpost-extended-remote",
+            "if $pio_rom_loaded == 0",
+            "set $pio_rom_loaded = 1",
             "set confirm off",
         ]
         cmds.extend(
@@ -1089,6 +1103,7 @@ class Espressif32Platform(PlatformBase):
         )
         cmds.extend([
             "set confirm on",
+            "end",
             "end",
         ])
         return cmds
@@ -1362,6 +1377,8 @@ class Espressif32Platform(PlatformBase):
             f'"{to_unix_path(debug_config.build_data["prog_path"][:-4])}.bin" '
             f'{app_offset} verify'
         )
+        # Tells the init commands that an app was flashed, so GDB reconnects
+        load_cmds.append("set $pio_loaded = 1")
         debug_config.load_cmds = load_cmds
 
     def _inject_debug_extensions(self, debug_config):
