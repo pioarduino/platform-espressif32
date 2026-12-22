@@ -27,8 +27,10 @@ def _backup_build_script(build_py_path: str, backup_path: str) -> None:
     """Back up the build script unless a backup already exists.
 
     Parallel builds share both files. The backup only appears under its final
-    name once it is complete, and never overwrites one that another build
+    name once it is complete, and does not overwrite one that another build
     created in the meantime: this copy may already contain that build's patches.
+    Only on macOS and Linux filesystems without hard links (e.g. exFAT) does a
+    tiny window remain between the check and the rename.
     """
     if not os.path.exists(build_py_path) or os.path.exists(backup_path):
         return
@@ -45,12 +47,20 @@ def _backup_build_script(build_py_path: str, backup_path: str) -> None:
         except FileExistsError:
             pass
         except OSError:
-            # Filesystem without hard links
+            # Filesystem without hard links. Unlike os.replace(), os.rename()
+            # refuses to overwrite an existing file on Windows.
             if not os.path.exists(backup_path):
-                os.replace(temp_path, backup_path)
+                try:
+                    os.rename(temp_path, backup_path)
+                except FileExistsError:
+                    pass
     finally:
-        if os.path.exists(temp_path):
+        try:
             os.remove(temp_path)
+        except (FileNotFoundError, PermissionError):
+            # Already renamed, or (Windows) another build has the file open.
+            # A leftover temporary file is harmless.
+            pass
 
 
 def _restore_build_script(build_py_path: str, backup_path: str) -> None:

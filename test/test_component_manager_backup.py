@@ -86,6 +86,40 @@ class TestBuildScriptBackup(unittest.TestCase):
         self.manager.restore_pioarduino_build_py()
         self.assert_only_original_left()
 
+    def test_fallback_keeps_backup_created_meanwhile(self):
+        """On Windows, os.rename() fails if another build was faster."""
+        real_replace = os.replace
+
+        def other_build_publishes():
+            self.backup_file.write_text(ORIGINAL, encoding="utf-8")
+            self.build_file.write_text(PATCHED, encoding="utf-8")
+
+        def rename(src, dst):
+            other_build_publishes()
+            raise FileExistsError(dst)
+
+        def replace(src, dst):
+            if Path(dst) == self.backup_file:  # would overwrite the backup
+                other_build_publishes()
+                Path(src).write_text(PATCHED, encoding="utf-8")
+            real_replace(src, dst)
+
+        with mock.patch.object(component_manager.os, "link", side_effect=OSError("unsupported")), \
+                mock.patch.object(component_manager.os, "rename", rename), \
+                mock.patch.object(component_manager.os, "replace", replace):
+            self.manager.backup_pioarduino_build_py()
+        self.manager.restore_pioarduino_build_py()
+        self.assert_only_original_left()
+
+    def test_backup_survives_failed_cleanup(self):
+        """On Windows, the temporary file can't be removed while it is open."""
+        with mock.patch.object(component_manager.os, "remove", side_effect=PermissionError("in use")):
+            self.manager.backup_pioarduino_build_py()
+        self.assertEqual(self.backup_file.read_text(encoding="utf-8"), ORIGINAL)
+        self.build_file.write_text(PATCHED, encoding="utf-8")
+        self.manager.restore_pioarduino_build_py()
+        self.assertEqual(self.build_file.read_text(encoding="utf-8"), ORIGINAL)
+
     def test_restore_retries_while_file_is_open(self):
         self.manager.backup_pioarduino_build_py()
         self.build_file.write_text(PATCHED, encoding="utf-8")
