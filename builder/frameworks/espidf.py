@@ -2178,14 +2178,15 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
                 current_edge = None
             elif not line.startswith(" "):
                 current_edge = None
-                if line.startswith("build ") and "phony" in line:
-                    phony_targets.update(
-                        _outputs(_ninja_build_outputs(line, "phony") or "")
-                    )
-                elif line.startswith("build ") and "_EXECUTABLE_LINKER_" in line:
-                    executables.update(_outputs(
-                        _ninja_build_outputs(line, r"\S*_EXECUTABLE_LINKER_\S*") or ""
-                    ))
+                if line.startswith("build "):
+                    # Match the rule, not the line: names may contain "phony"
+                    phony = _ninja_build_outputs(line, "phony")
+                    if phony is not None:
+                        phony_targets.update(_outputs(phony))
+                    elif "_EXECUTABLE_LINKER_" in line:
+                        executables.update(_outputs(
+                            _ninja_build_outputs(line, r"\S*_EXECUTABLE_LINKER_\S*") or ""
+                        ))
     ninja_custom_targets = set(edge_of)
 
     generated_targets = []
