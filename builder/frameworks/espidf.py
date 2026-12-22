@@ -2108,11 +2108,11 @@ def _ninja_split(text):
     return tokens
 
 
-def _ninja_custom_command_outputs(line):
-    """Outputs part of a "build ...: CUSTOM_COMMAND ..." line, or None.
+def _ninja_build_outputs(line, rule):
+    """Outputs part of a "build ...: <rule> ..." line, or None.
 
     "$x" pairs are escapes ("$:" is an escaped colon, "$$" a literal dollar),
-    so scan them as pairs to find the first real ": CUSTOM_COMMAND".
+    so scan them as pairs to find the first real ": <rule>".
     """
     rest = line[len("build "):]
     i = 0
@@ -2120,7 +2120,7 @@ def _ninja_custom_command_outputs(line):
         if rest[i] == "$":
             i += 2
             continue
-        if rest[i] == ":" and re.match(r"\s+CUSTOM_COMMAND\b", rest[i + 1:]):
+        if rest[i] == ":" and re.match(r"\s+%s(?!\S)" % rule, rest[i + 1:]):
             return rest[:i]
         i += 1
     return None
@@ -2144,33 +2144,42 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
         path = fs.to_unix_path(path.strip())
         return path[2:] if path.startswith("./") else path
 
+    def _outputs(text):
+        for out in _ninja_split(text.replace("${cmake_ninja_workdir}", "")):
+            if out != "|":  # implicit outputs follow
+                out = _norm(out)
+                if out:
+                    yield out
+
     # Read ninja build file once to find the CUSTOM_COMMAND edges: the outputs
-    # of each edge and its raw command (to detect changed commands)
+    # of each edge and its raw command (to detect changed commands). Phony
+    # edges are CMake's utility targets and aliases.
     edge_of = {}          # output -> edge index
     edge_outputs = []     # edge index -> [outputs]
     edge_commands = []    # edge index -> raw COMMAND line
+    phony_targets = set()
     current_edge = None
     with open(ninja_buildfile, encoding="utf8") as fp:
         for line in fp:
             outputs = None
             if "CUSTOM_COMMAND" in line and line.startswith("build "):
-                outputs = _ninja_custom_command_outputs(line)
+                outputs = _ninja_build_outputs(line, "CUSTOM_COMMAND")
             if outputs is not None:
                 current_edge = len(edge_outputs)
                 edge_outputs.append([])
                 edge_commands.append("")
-                for out in _ninja_split(outputs.replace("${cmake_ninja_workdir}", "")):
-                    if out == "|":
-                        continue  # implicit outputs follow
-                    out = _norm(out)
-                    if out:
-                        edge_of[out] = current_edge
-                        edge_outputs[current_edge].append(out)
+                for out in _outputs(outputs):
+                    edge_of[out] = current_edge
+                    edge_outputs[current_edge].append(out)
             elif current_edge is not None and line.startswith("  COMMAND = "):
                 edge_commands[current_edge] = line[len("  COMMAND = "):].rstrip("\n")
                 current_edge = None
             elif not line.startswith(" "):
                 current_edge = None
+                if line.startswith("build ") and "phony" in line:
+                    phony_targets.update(
+                        _outputs(_ninja_build_outputs(line, "phony") or "")
+                    )
     ninja_custom_targets = set(edge_of)
 
     generated_targets = []
@@ -2205,17 +2214,17 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
     # Known limitation: inputs that a command lists only in its depfile are
     # not part of the freshness check.
     def _query_inputs(targets):
-        """Explicit and implicit inputs of each target, from 'ninja -t query'."""
+        """(inputs, order-only inputs) of each target, from 'ninja -t query'."""
         result = exec_command(
             [ninja_exe, "-C", build_dir, "-t", "query", *targets]
         )
-        inputs = {}
+        found = {}
         current = None
         section = None
         for line in result.get("out", "").splitlines():
             if not line.startswith(" ") and line.endswith(":"):
                 current = _norm(line[:-1])
-                inputs[current] = []
+                found[current] = ([], [])
                 section = None
             elif line.strip().startswith("input:"):
                 section = "input"
@@ -2224,22 +2233,48 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
             elif current and section == "input":
                 item = line.strip()
                 if item.startswith("||"):
-                    continue  # order-only
-                if item.startswith("|"):
-                    item = item[1:]  # implicit
-                inputs[current].append(_norm(item))
-        return inputs
+                    found[current][1].append(_norm(item[2:]))
+                else:
+                    if item.startswith("|"):
+                        item = item[1:]  # implicit
+                    found[current][0].append(_norm(item))
+        return found
 
     deps = {}
+    order_only = {}
     pending = [t for t, _ in generated_targets]
     while pending:
         found = _query_inputs(pending)
-        pending = []
-        for target, ins in found.items():
+        queued = {}
+        for target, (ins, order_ins) in found.items():
             deps[target] = ins
-            for inp in ins:
-                if inp in ninja_custom_targets and inp not in deps and inp not in pending:
-                    pending.append(inp)
+            order_only[target] = order_ins
+            for inp in ins + order_ins:
+                if inp in ninja_custom_targets or inp in phony_targets:
+                    queued[inp] = True
+        pending = [t for t in queued if t not in deps]
+
+    def _prerequisites(target):
+        """Custom commands that must run before target without being its inputs.
+
+        "DEPENDS <custom target>" becomes an order-only dependency on a phony
+        utility target. Follow those, but never into libraries.
+        """
+        found = []
+        seen = set()
+        queue = order_only.get(target, []) + [
+            inp for inp in deps.get(target, []) if inp in phony_targets
+        ]
+        while queue:
+            item = queue.pop(0)
+            if item in seen:
+                continue
+            seen.add(item)
+            if item in ninja_custom_targets:
+                found.append(item)
+            elif item in phony_targets:
+                queue += deps.get(item, []) + order_only.get(item, [])
+        return found
 
     def _abs(p):
         return p if os.path.isabs(p) else os.path.join(build_dir, p)
@@ -2261,6 +2296,26 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
     def _command_id(target):
         command = edge_commands[edge_of[target]]
         return hashlib.sha1(command.encode("utf8")).hexdigest()
+
+    def _save_records():
+        try:
+            with open(record_file, "w", encoding="utf8") as fp:
+                json.dump(records, fp, indent=0, sort_keys=True)
+        except OSError:
+            pass
+
+    runnable = {}
+
+    def _can_run(target):
+        """False if target needs a file that only a full ninja build creates."""
+        if target not in runnable:
+            runnable[target] = True  # guards against cycles
+            runnable[target] = all(
+                _can_run(inp) if inp in ninja_custom_targets
+                else inp in phony_targets or _mtime(inp) is not None
+                for inp in deps.get(target, [])
+            )
+        return runnable[target]
 
     order = []
     state = {}
@@ -2291,6 +2346,12 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
                     break
         state[target] = stale
         if stale:
+            # Like ninja, order-only prerequisites run first but don't make
+            # the target outdated. Libraries are not built here, so leave out
+            # prerequisites that need compiled files.
+            for prerequisite in _prerequisites(target):
+                if _can_run(prerequisite):
+                    _visit(prerequisite)
             order.append(target)
         return stale
 
@@ -2305,12 +2366,12 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
     done_edges = set()
     failed = set()
 
-    def _fail(outputs):
-        # Skip consumers in this run, and forget the last successful command
-        # so the next run retries even if a partial output looks fresh
-        failed.update(outputs)
-        for out in outputs:
+    # Forget the last successful commands before running anything: a command
+    # that fails or is interrupted may leave a partial output that looks fresh
+    for target in order:
+        for out in edge_outputs[edge_of[target]]:
             records.pop(out, None)
+    _save_records()
 
     for target in order:
         edge = edge_of[target]
@@ -2320,14 +2381,14 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
         outputs = edge_outputs[edge]
         # Do not regenerate from the old output of a step that failed
         if any(inp in failed for out in outputs for inp in deps.get(out, [])):
-            _fail(outputs)
+            failed.update(outputs)
             continue
         result = exec_command(
             [ninja_exe, "-C", build_dir, "-t", "commands", "-s", target]
         )
         commands = [c for c in result.get("out", "").splitlines() if c.strip()]
         if not commands:
-            _fail(outputs)
+            failed.update(outputs)
             continue
         # Ninja creates the output directories before it runs a command
         try:
@@ -2335,7 +2396,7 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
                 Path(_abs(out)).parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             print("Warning: cannot create output directory for %s: %s" % (target, exc))
-            _fail(outputs)
+            failed.update(outputs)
             continue
         result = exec_command(commands[-1], shell=True, cwd=build_dir, env=idf_env)
         if result["returncode"] != 0:
@@ -2344,16 +2405,12 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
             # truly missing.
             if result.get("err"):
                 print(result["err"])
-            _fail(outputs)
+            failed.update(outputs)
             continue
         for out in outputs:
             records[out] = _command_id(out)
 
-    try:
-        with open(record_file, "w", encoding="utf8") as fp:
-            json.dump(records, fp, indent=0, sort_keys=True)
-    except OSError:
-        pass
+    _save_records()
 
 
 def compile_source_files(
