@@ -2274,13 +2274,19 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
         for inp in deps.get(target, []):
             if inp in ninja_custom_targets and _visit(inp):
                 stale = True
-        out_mtime = _mtime(target)
-        if out_mtime is None or records.get(target) != _command_id(target):
+        # Check every output of the edge, not just this one: a command that
+        # writes gen.c and gen.h must run again when gen.h is missing
+        outputs = edge_outputs[edge_of[target]]
+        out_mtimes = [_mtime(out) for out in outputs]
+        if None in out_mtimes or any(
+            records.get(out) != _command_id(out) for out in outputs
+        ):
             stale = True
         elif not stale:
+            oldest = min(out_mtimes)
             for inp in deps.get(target, []):
                 in_mtime = _mtime(inp)
-                if in_mtime is not None and in_mtime > out_mtime:
+                if in_mtime is not None and in_mtime > oldest:
                     stale = True
                     break
         state[target] = stale
@@ -2298,6 +2304,14 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
     populate_idf_env_vars(idf_env)
     done_edges = set()
     failed = set()
+
+    def _fail(outputs):
+        # Skip consumers in this run, and forget the last successful command
+        # so the next run retries even if a partial output looks fresh
+        failed.update(outputs)
+        for out in outputs:
+            records.pop(out, None)
+
     for target in order:
         edge = edge_of[target]
         if edge in done_edges:
@@ -2306,14 +2320,14 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
         outputs = edge_outputs[edge]
         # Do not regenerate from the old output of a step that failed
         if any(inp in failed for out in outputs for inp in deps.get(out, [])):
-            failed.update(outputs)
+            _fail(outputs)
             continue
         result = exec_command(
             [ninja_exe, "-C", build_dir, "-t", "commands", "-s", target]
         )
         commands = [c for c in result.get("out", "").splitlines() if c.strip()]
         if not commands:
-            failed.update(outputs)
+            _fail(outputs)
             continue
         # Ninja creates the output directories before it runs a command
         try:
@@ -2321,7 +2335,7 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
                 Path(_abs(out)).parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             print("Warning: cannot create output directory for %s: %s" % (target, exc))
-            failed.update(outputs)
+            _fail(outputs)
             continue
         result = exec_command(commands[-1], shell=True, cwd=build_dir, env=idf_env)
         if result["returncode"] != 0:
@@ -2330,7 +2344,7 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
             # truly missing.
             if result.get("err"):
                 print(result["err"])
-            failed.update(outputs)
+            _fail(outputs)
             continue
         for out in outputs:
             records[out] = _command_id(out)
