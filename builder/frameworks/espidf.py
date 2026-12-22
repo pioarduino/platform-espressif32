@@ -2363,15 +2363,16 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
                     stale = True
                     break
         state[target] = stale
+        # Like ninja, bring order-only prerequisites up to date even if the
+        # target is fresh (it may include a header they create), but don't let
+        # them make the target outdated. Libraries are not built here, so leave
+        # out prerequisites that need compiled files.
+        prerequisites[target] = [
+            p for p in _prerequisites(target) if _can_run(p)
+        ]
+        for prerequisite in prerequisites[target]:
+            _visit(prerequisite)
         if stale:
-            # Like ninja, order-only prerequisites run first but don't make
-            # the target outdated. Libraries are not built here, so leave out
-            # prerequisites that need compiled files.
-            prerequisites[target] = [
-                p for p in _prerequisites(target) if _can_run(p)
-            ]
-            for prerequisite in prerequisites[target]:
-                _visit(prerequisite)
             order.append(target)
         return stale
 
