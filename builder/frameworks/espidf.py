@@ -2108,6 +2108,24 @@ def _ninja_split(text):
     return tokens
 
 
+def _ninja_custom_command_outputs(line):
+    """Outputs part of a "build ...: CUSTOM_COMMAND ..." line, or None.
+
+    "$x" pairs are escapes ("$:" is an escaped colon, "$$" a literal dollar),
+    so scan them as pairs to find the first real ": CUSTOM_COMMAND".
+    """
+    rest = line[len("build "):]
+    i = 0
+    while i < len(rest):
+        if rest[i] == "$":
+            i += 2
+            continue
+        if rest[i] == ":" and re.match(r"\s+CUSTOM_COMMAND\b", rest[i + 1:]):
+            return rest[:i]
+        i += 1
+    return None
+
+
 def _ensure_generated_sources(config, project_src_dir, build_dir):
     """Generate missing or outdated generated source files (CMake custom commands)."""
     generated_sources = [
@@ -2134,12 +2152,10 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
     current_edge = None
     with open(ninja_buildfile, encoding="utf8") as fp:
         for line in fp:
+            outputs = None
             if "CUSTOM_COMMAND" in line and line.startswith("build "):
-                # Output target(s) before ": CUSTOM_COMMAND" ("$:" is an
-                # escaped colon, so it never matches this separator)
-                outputs = re.split(
-                    r"(?<!\$):\s+CUSTOM_COMMAND\b", line[len("build "):], maxsplit=1
-                )[0]
+                outputs = _ninja_custom_command_outputs(line)
+            if outputs is not None:
                 current_edge = len(edge_outputs)
                 edge_outputs.append([])
                 edge_commands.append("")
@@ -2297,10 +2313,16 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
         )
         commands = [c for c in result.get("out", "").splitlines() if c.strip()]
         if not commands:
+            failed.update(outputs)
             continue
         # Ninja creates the output directories before it runs a command
-        for out in outputs:
-            Path(_abs(out)).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            for out in outputs:
+                Path(_abs(out)).parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            print("Warning: cannot create output directory for %s: %s" % (target, exc))
+            failed.update(outputs)
+            continue
         result = exec_command(commands[-1], shell=True, cwd=build_dir, env=idf_env)
         if result["returncode"] != 0:
             # Non-fatal: some targets (ULP, cert bundles) are built by
