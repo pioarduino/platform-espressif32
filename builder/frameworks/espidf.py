@@ -2153,11 +2153,13 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
 
     # Read ninja build file once to find the CUSTOM_COMMAND edges: the outputs
     # of each edge and its raw command (to detect changed commands). Phony
-    # edges are CMake's utility targets and aliases.
+    # edges are CMake's utility targets and aliases. Executables are not built
+    # here, but commands may need them.
     edge_of = {}          # output -> edge index
     edge_outputs = []     # edge index -> [outputs]
     edge_commands = []    # edge index -> raw COMMAND line
     phony_targets = set()
+    executables = set()
     current_edge = None
     with open(ninja_buildfile, encoding="utf8") as fp:
         for line in fp:
@@ -2180,6 +2182,10 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
                     phony_targets.update(
                         _outputs(_ninja_build_outputs(line, "phony") or "")
                     )
+                elif line.startswith("build ") and "_EXECUTABLE_LINKER_" in line:
+                    executables.update(_outputs(
+                        _ninja_build_outputs(line, r"\S*_EXECUTABLE_LINKER_\S*") or ""
+                    ))
     ninja_custom_targets = set(edge_of)
 
     generated_targets = []
@@ -2302,7 +2308,14 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
             with open(record_file, "w", encoding="utf8") as fp:
                 json.dump(records, fp, indent=0, sort_keys=True)
         except OSError:
-            pass
+            # Don't leave outdated hashes behind: without the file, everything
+            # is generated again
+            try:
+                os.remove(record_file)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                print("Warning: cannot update %s: %s" % (record_file, exc))
 
     runnable = {}
 
@@ -2314,11 +2327,16 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
                 _can_run(inp) if inp in ninja_custom_targets
                 else inp in phony_targets or _mtime(inp) is not None
                 for inp in deps.get(target, [])
+            ) and all(
+                # "COMMAND <executable target>" can be an order-only input
+                _mtime(inp) is not None
+                for inp in order_only.get(target, []) if inp in executables
             )
         return runnable[target]
 
     order = []
     state = {}
+    prerequisites = {}    # target -> prerequisites that run before it
 
     def _visit(target):
         """Post-order walk; returns True if target must be (re)generated."""
@@ -2349,9 +2367,11 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
             # Like ninja, order-only prerequisites run first but don't make
             # the target outdated. Libraries are not built here, so leave out
             # prerequisites that need compiled files.
-            for prerequisite in _prerequisites(target):
-                if _can_run(prerequisite):
-                    _visit(prerequisite)
+            prerequisites[target] = [
+                p for p in _prerequisites(target) if _can_run(p)
+            ]
+            for prerequisite in prerequisites[target]:
+                _visit(prerequisite)
             order.append(target)
         return stale
 
@@ -2380,7 +2400,10 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
         done_edges.add(edge)
         outputs = edge_outputs[edge]
         # Do not regenerate from the old output of a step that failed
-        if any(inp in failed for out in outputs for inp in deps.get(out, [])):
+        if any(
+            inp in failed for out in outputs
+            for inp in deps.get(out, []) + prerequisites.get(out, [])
+        ):
             failed.update(outputs)
             continue
         result = exec_command(
