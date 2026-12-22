@@ -14,11 +14,74 @@ import json
 import os
 import shutil
 import re
+import tempfile
+import time
 import yaml
 from pathlib import Path
 from typing import Set, Optional, Dict, Any, List, Tuple
 from yaml import SafeLoader
 from platformio.exception import PlatformioException
+
+
+def _backup_build_script(build_py_path: str, backup_path: str) -> None:
+    """Back up the build script unless a backup already exists.
+
+    Parallel builds share both files. The backup only appears under its final
+    name once it is complete, and does not overwrite one that another build
+    created in the meantime: this copy may already contain that build's patches.
+    Only on macOS and Linux filesystems without hard links (e.g. exFAT) does a
+    tiny window remain between the check and the rename.
+    """
+    if not os.path.exists(build_py_path) or os.path.exists(backup_path):
+        return
+
+    fd, temp_path = tempfile.mkstemp(
+        prefix=os.path.basename(backup_path) + ".", suffix=".tmp",
+        dir=os.path.dirname(backup_path),
+    )
+    os.close(fd)
+    try:
+        shutil.copy2(build_py_path, temp_path)
+        try:
+            os.link(temp_path, backup_path)  # fails if the backup exists
+        except FileExistsError:
+            pass
+        except OSError:
+            # Filesystem without hard links. Unlike os.replace(), os.rename()
+            # refuses to overwrite an existing file on Windows.
+            if not os.path.exists(backup_path):
+                try:
+                    os.rename(temp_path, backup_path)
+                except FileExistsError:
+                    pass
+    finally:
+        try:
+            os.remove(temp_path)
+        except (FileNotFoundError, PermissionError):
+            # Already renamed, or (Windows) another build has the file open.
+            # A leftover temporary file is harmless.
+            pass
+
+
+def _restore_build_script(build_py_path: str, backup_path: str) -> None:
+    """Move the backup back over the build script in one atomic step.
+
+    A missing backup means there is nothing to restore, or that a parallel
+    build has already restored it.
+    """
+    attempts = 10
+    for attempt in range(attempts):
+        try:
+            os.replace(backup_path, build_py_path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as exc:
+            # Windows refuses the rename while another process has a file open
+            if attempt == attempts - 1:
+                print(f"Warning: could not restore {build_py_path}: {exc}")
+                return
+            time.sleep(0.1)
 
 
 def _project_option(env, name):
@@ -502,8 +565,7 @@ class ComponentHandler:
         build_py_path = str(Path(self.config.arduino_libs_mcu) / "pioarduino-build.py")
         backup_path = str(Path(self.config.arduino_libs_mcu) / f"pioarduino-build.py.{self.config.mcu}")
 
-        if os.path.exists(build_py_path) and not os.path.exists(backup_path):
-            shutil.copy2(build_py_path, backup_path)
+        _backup_build_script(build_py_path, backup_path)
 
     def _cleanup_removed_components(self) -> None:
         """
@@ -1173,8 +1235,7 @@ class LibraryIgnoreHandler:
         build_py_path = str(Path(self.config.arduino_libs_mcu) / "pioarduino-build.py")
         backup_path = str(Path(self.config.arduino_libs_mcu) / f"pioarduino-build.py.{self.config.mcu}")
 
-        if os.path.exists(build_py_path) and not os.path.exists(backup_path):
-            shutil.copy2(build_py_path, backup_path)
+        _backup_build_script(build_py_path, backup_path)
 
 
 class BackupManager:
@@ -1212,8 +1273,7 @@ class BackupManager:
         build_py_path = str(Path(self.config.arduino_libs_mcu) / "pioarduino-build.py")
         backup_path = str(Path(self.config.arduino_libs_mcu) / f"pioarduino-build.py.{self.config.mcu}")
 
-        if os.path.exists(build_py_path) and not os.path.exists(backup_path):
-            shutil.copy2(build_py_path, backup_path)
+        _backup_build_script(build_py_path, backup_path)
 
     def restore_pioarduino_build_py(self, target=None, source=None, env=None) -> None:
         """
@@ -1231,9 +1291,7 @@ class BackupManager:
         build_py_path = str(Path(self.config.arduino_libs_mcu) / "pioarduino-build.py")
         backup_path = str(Path(self.config.arduino_libs_mcu) / f"pioarduino-build.py.{self.config.mcu}")
 
-        if os.path.exists(backup_path):
-            shutil.copy2(backup_path, build_py_path)
-            os.remove(backup_path)
+        _restore_build_script(build_py_path, backup_path)
 
 
 class ComponentManager:
