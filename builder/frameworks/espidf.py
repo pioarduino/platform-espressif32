@@ -2087,6 +2087,27 @@ def prepare_build_envs(config, default_env, debug_allowed=True):
     return build_envs
 
 
+def _ninja_split(text):
+    """Split a ninja path list on unescaped spaces and decode "$ ", "$:", "$$"."""
+    tokens, cur, i = [], [], 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "$" and i + 1 < len(text) and text[i + 1] in " :$":
+            cur.append(text[i + 1])
+            i += 2
+            continue
+        if ch in " \t":
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
 def _ensure_generated_sources(config, project_src_dir, build_dir):
     """Generate missing or outdated generated source files (CMake custom commands)."""
     generated_sources = [
@@ -2105,35 +2126,36 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
         path = fs.to_unix_path(path.strip())
         return path[2:] if path.startswith("./") else path
 
-    # Read ninja build file once to find which generated targets have
-    # CUSTOM_COMMANDs, and the raw command of each (to detect changed commands)
-    ninja_custom_targets = set()
-    custom_commands = {}
-    last_outputs = []
+    # Read ninja build file once to find the CUSTOM_COMMAND edges: the outputs
+    # of each edge and its raw command (to detect changed commands)
+    edge_of = {}          # output -> edge index
+    edge_outputs = []     # edge index -> [outputs]
+    edge_commands = []    # edge index -> raw COMMAND line
+    current_edge = None
     with open(ninja_buildfile, encoding="utf8") as fp:
         for line in fp:
             if "CUSTOM_COMMAND" in line and line.startswith("build "):
-                # Extract the output target(s) before the colon
+                # Output target(s) before ": CUSTOM_COMMAND" ("$:" is an
+                # escaped colon, so it never matches this separator)
                 outputs = re.split(
-                    r":\s+CUSTOM_COMMAND\b", line, maxsplit=1
-                )[0].replace("build ", "").strip()
-                last_outputs = []
-                for out in outputs.split():
+                    r"(?<!\$):\s+CUSTOM_COMMAND\b", line[len("build "):], maxsplit=1
+                )[0]
+                current_edge = len(edge_outputs)
+                edge_outputs.append([])
+                edge_commands.append("")
+                for out in _ninja_split(outputs.replace("${cmake_ninja_workdir}", "")):
                     if out == "|":
-                        continue
-                    out = _norm(
-                        out.replace("${cmake_ninja_workdir}", "")
-                        .replace("$:", ":")
-                    )
+                        continue  # implicit outputs follow
+                    out = _norm(out)
                     if out:
-                        ninja_custom_targets.add(out)
-                        last_outputs.append(out)
-            elif last_outputs and line.startswith("  COMMAND = "):
-                for out in last_outputs:
-                    custom_commands[out] = line[len("  COMMAND = "):].rstrip("\n")
-                last_outputs = []
+                        edge_of[out] = current_edge
+                        edge_outputs[current_edge].append(out)
+            elif current_edge is not None and line.startswith("  COMMAND = "):
+                edge_commands[current_edge] = line[len("  COMMAND = "):].rstrip("\n")
+                current_edge = None
             elif not line.startswith(" "):
-                last_outputs = []
+                current_edge = None
+    ninja_custom_targets = set(edge_of)
 
     generated_targets = []
     for source in generated_sources:
@@ -2144,9 +2166,9 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
             abs_path = src_path
         # Ninja targets are relative to build_dir, not project_src_dir
         try:
-            ninja_target = fs.to_unix_path(
+            ninja_target = _norm(
                 str(Path(abs_path).resolve().relative_to(Path(build_dir).resolve()))
-            ).lstrip("./")
+            )
         except ValueError:
             continue
         if ninja_target not in ninja_custom_targets:
@@ -2164,8 +2186,10 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
     # so generating one source (e.g. esp_err_codes/esp_wifi_esp_err_codes.c)
     # would compile most of ESP-IDF in the CMake tree. Instead, walk only the
     # custom-command edges like make and run their own commands directly.
+    # Known limitation: inputs that a command lists only in its depfile are
+    # not part of the freshness check.
     def _query_inputs(targets):
-        """Explicit inputs of each target, from 'ninja -t query'."""
+        """Explicit and implicit inputs of each target, from 'ninja -t query'."""
         result = exec_command(
             [ninja_exe, "-C", build_dir, "-t", "query", *targets]
         )
@@ -2219,7 +2243,7 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
         records = {}
 
     def _command_id(target):
-        command = custom_commands.get(target, "")
+        command = edge_commands[edge_of[target]]
         return hashlib.sha1(command.encode("utf8")).hexdigest()
 
     order = []
@@ -2229,6 +2253,7 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
         """Post-order walk; returns True if target must be (re)generated."""
         if target in state:
             return state[target]
+        state[target] = False  # guards against cycles
         stale = False
         for inp in deps.get(target, []):
             if inp in ninja_custom_targets and _visit(inp):
@@ -2255,13 +2280,27 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
 
     idf_env = os.environ.copy()
     populate_idf_env_vars(idf_env)
+    done_edges = set()
+    failed = set()
     for target in order:
+        edge = edge_of[target]
+        if edge in done_edges:
+            continue  # one command for all outputs of an edge
+        done_edges.add(edge)
+        outputs = edge_outputs[edge]
+        # Do not regenerate from the old output of a step that failed
+        if any(inp in failed for out in outputs for inp in deps.get(out, [])):
+            failed.update(outputs)
+            continue
         result = exec_command(
             [ninja_exe, "-C", build_dir, "-t", "commands", "-s", target]
         )
         commands = [c for c in result.get("out", "").splitlines() if c.strip()]
         if not commands:
             continue
+        # Ninja creates the output directories before it runs a command
+        for out in outputs:
+            Path(_abs(out)).parent.mkdir(parents=True, exist_ok=True)
         result = exec_command(commands[-1], shell=True, cwd=build_dir, env=idf_env)
         if result["returncode"] != 0:
             # Non-fatal: some targets (ULP, cert bundles) are built by
@@ -2269,8 +2308,10 @@ def _ensure_generated_sources(config, project_src_dir, build_dir):
             # truly missing.
             if result.get("err"):
                 print(result["err"])
+            failed.update(outputs)
             continue
-        records[target] = _command_id(target)
+        for out in outputs:
+            records[out] = _command_id(out)
 
     try:
         with open(record_file, "w", encoding="utf8") as fp:
