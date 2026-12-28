@@ -1568,6 +1568,26 @@ def get_sdk_configuration():
         return {}
 
 
+def configure_120mhz_flash_image(env, sdk_config):
+    """
+    Set the image header values esptool writes for 120 MHz flash.
+
+    They apply to building the bootloader, uploading and the factory image, and
+    follow what ESP-IDF does in components/esptool_py.
+    """
+    if not sdk_config.get("ESPTOOLPY_FLASHFREQ_120M", False):
+        return
+
+    # The image header has no 120 MHz setting. The bootloader raises the clock.
+    env.Replace(BOARD_F_FLASH="80000000L")
+
+    # The application changes the dummy cycles of the flash chip, and only a
+    # power cycle resets them. After any other reset the ROM can't read a
+    # bootloader in DIO mode and the chip hangs. DOUT doesn't use these cycles.
+    if sdk_config.get("BOOTLOADER_FLASH_DC_AWARE", False):
+        env.Replace(BOARD_FLASH_MODE="dout")
+
+
 def load_component_paths(framework_components_dir, ignored_component_prefixes=None):
     def _scan_components_from_framework():
         result = []
@@ -3340,6 +3360,7 @@ target_configs = load_target_configurations(
 )
 
 sdk_config = get_sdk_configuration()
+configure_120mhz_flash_image(env, sdk_config)
 
 project_target_name = "__idf_%s" % os.path.basename(PROJECT_SRC_DIR)
 if project_target_name not in target_configs:
